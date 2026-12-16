@@ -1,7 +1,7 @@
 //! Keyboards and mice read from `/dev/input/event*`.
 
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -69,6 +69,7 @@ impl EvdevInput {
                 open.info.path.display()
             );
         }
+        warn_about_unusable_setup(&devices);
         Ok(Self { devices })
     }
 
@@ -139,6 +140,55 @@ impl InputSource for EvdevInput {
         }
         Ok(())
     }
+}
+
+const INPUT_DIR: &str = "/dev/input";
+
+/// Device enumeration silently skips nodes the user cannot open, which hides
+/// the most common setup problem: a mouse readable only by the `input` group.
+fn warn_about_unusable_setup(devices: &[OpenDevice]) {
+    let unreadable = unreadable_event_nodes(Path::new(INPUT_DIR));
+    if !unreadable.is_empty() {
+        let names: Vec<String> = unreadable
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        log::warn!(
+            "cannot read {} input devices in {INPUT_DIR} ({}), so they are ignored; \
+             if your mouse is missing, run `sudo usermod -aG input $USER` and log in again",
+            names.len(),
+            names.join(" ")
+        );
+    }
+    if !devices
+        .iter()
+        .any(|open| open.info.kind == DeviceKind::Mouse)
+    {
+        log::warn!("no mouse found: mouse aim will not work");
+    }
+}
+
+/// `event*` nodes in `dir` that exist but cannot be opened for reading.
+fn unreadable_event_nodes(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("event"))
+        })
+        .filter(|path| {
+            std::fs::File::open(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        })
+        .collect();
+    nodes.sort();
+    nodes
 }
 
 /// Lists every keyboard and mouse the current user can open.
@@ -249,6 +299,28 @@ mod tests {
             translate(raw(EventType::RELATIVE, RelativeAxisCode::REL_Y.0, 3)),
             Some(InputEvent::Motion { dx: 0, dy: 3 })
         );
+    }
+
+    #[test]
+    fn unreadable_event_nodes_are_reported_and_others_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("aimlink-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let locked = dir.join("event17");
+        let readable = dir.join("event5");
+        let unrelated = dir.join("mouse0");
+        for path in [&locked, &readable, &unrelated] {
+            std::fs::write(path, b"").unwrap();
+        }
+        for path in [&locked, &unrelated] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let unreadable = unreadable_event_nodes(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(unreadable, vec![locked]);
     }
 
     #[test]

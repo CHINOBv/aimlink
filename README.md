@@ -25,9 +25,9 @@ keyboard + mouse ──evdev──▶ aimlink ──uinput──▶ virtual Xbox
 
 ## Setup
 
-1. Check that your user can read input devices: `aimlink --list-devices`
-   must list your keyboard and mouse. Many desktops already grant this; if the
-   list is empty, add yourself to the `input` group and log in again:
+1. Let your user read input devices. Some desktops grant access to keyboards
+   but not to mice, so add yourself to the `input` group and log in again,
+   then check that `aimlink --list-devices` lists your mouse:
 
    ```fish
    sudo usermod -aG input $USER
