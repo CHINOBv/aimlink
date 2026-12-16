@@ -102,3 +102,13 @@ trigger_rise_ms = 350
 trigger_fall_ms = 100
 steer_rise_ms = 180
 steer_return_ms = 120
+
+# Pressure-sensitive keys of an EPOMAKER HE68 (Hall effect) keyboard. When it
+# is connected by USB, these keys report how deep they are pressed: half
+# pressing W walks or accelerates halfway. Other keyboards are unaffected.
+# Check what the keyboard reports with `aimlink --analog-monitor`.
+[analog]
+enabled = true
+keys = ["KEY_W", "KEY_A", "KEY_S", "KEY_D"]
+deadzone_mm = 0.3      # travel ignored as resting noise
+full_travel_mm = 3.0   # travel that counts as fully pressed (max 4.0)

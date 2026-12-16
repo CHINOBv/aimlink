@@ -112,17 +112,29 @@ impl Mapper {
             InputEvent::Key {
                 code,
                 pressed: true,
-            } => self.press(code, 1.0),
+            } => {
+                // Analog keyboards also send a regular press once a key
+                // actuates; it must not override the measured pressure.
+                if !self.held.contains_key(&code) {
+                    self.press(code, 1.0);
+                }
+            }
             InputEvent::Key {
                 code,
                 pressed: false,
-            } => self.release(code),
+            } => {
+                // Always honoured, so a key cannot stay stuck if the pressure
+                // stream stops while it is held.
+                self.held.remove(&code);
+            }
             InputEvent::Analog { code, pressure } => {
                 let pressure = pressure.clamp(0.0, 1.0);
-                if pressure > 0.0 {
-                    self.press(code, pressure);
+                if pressure == 0.0 {
+                    self.held.remove(&code);
+                } else if let Some(held) = self.held.get_mut(&code) {
+                    held.pressure = pressure;
                 } else {
-                    self.release(code);
+                    self.press(code, pressure);
                 }
             }
             InputEvent::Motion { dx, dy } => {
@@ -226,12 +238,6 @@ impl Mapper {
     }
 
     fn press(&mut self, code: InputCode, pressure: f32) {
-        if let Some(held) = self.held.get_mut(&code) {
-            // Analog keys report new depths while held; regular keys never
-            // repeat a press.
-            held.pressure = pressure;
-            return;
-        }
         // Resolve every action with the layer active at press time, then
         // apply layer switches, so e.g. "enter vehicle + switch to the
         // vehicle layer" sends the same button in both directions.
@@ -245,10 +251,6 @@ impl Mapper {
             }
         }
         self.held.insert(code, HeldInput { actions, pressure });
-    }
-
-    fn release(&mut self, code: InputCode) {
-        self.held.remove(&code);
     }
 }
 
@@ -538,5 +540,42 @@ mod tests {
         assert!((light.left_stick.y + 0.4).abs() < 1e-6);
         assert!((deep.left_stick.y + 0.9).abs() < 1e-6);
         assert_eq!(released, PadState::NEUTRAL);
+    }
+
+    fn analog(code: InputCode, pressure: f32) -> InputEvent {
+        InputEvent::Analog { code, pressure }
+    }
+
+    #[test]
+    fn digital_press_does_not_override_pressure() {
+        let mut mapper = mapper();
+
+        mapper.handle(analog(KEY_W, 0.3));
+        mapper.handle(press(KEY_W));
+
+        assert!((mapper.tick(TICK).left_stick.y + 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn digital_release_frees_an_analog_key_even_if_pressure_stops() {
+        let mut mapper = mapper();
+
+        mapper.handle(analog(KEY_W, 0.6));
+        mapper.handle(press(KEY_W));
+        // The travel stream stops (e.g. the vendor app turned it off), so only
+        // the regular release arrives.
+        mapper.handle(release(KEY_W));
+
+        assert_eq!(mapper.tick(TICK), PadState::NEUTRAL);
+    }
+
+    #[test]
+    fn pressure_takes_over_a_digitally_held_key() {
+        let mut mapper = mapper();
+
+        mapper.handle(press(KEY_W));
+        mapper.handle(analog(KEY_W, 0.5));
+
+        assert!((mapper.tick(TICK).left_stick.y + 0.5).abs() < 1e-6);
     }
 }

@@ -52,6 +52,7 @@ aimlink                       # run with ~/.config/aimlink/config.toml or built-
 aimlink --config gta.toml     # run with a specific file
 aimlink --list-devices        # keyboards and mice it can use
 aimlink --list-keys           # input names accepted in the config
+aimlink --analog-monitor      # live key travel of an EPOMAKER HE68
 aimlink --print-default-config > ~/.config/aimlink/config.toml
 ```
 
@@ -100,11 +101,29 @@ steer_rise_ms = 180     # centre to full lock
 steer_return_ms = 120   # full lock back to centre
 ```
 
-**Analog (Hall effect) keyboards.** The core already accepts per-key
-pressure (0-100 %) and applies it to triggers and sticks. Reading it from a
-device is not implemented yet, because keyboards expose analog values in
-different ways (or not at all); contributions for specific models are
-welcome.
+**Analog keys (EPOMAKER HE68).** Hall effect keyboards measure how deep each
+key is pressed. The HE68 (USB `3151:502d`) reports it over a vendor protocol,
+which aimlink enables when the keyboard is connected by USB: half pressing W
+walks slowly or accelerates halfway, and A/D steer gradually. Configure it in
+`[analog]` (keys, dead zone, full travel). Other keyboards keep working
+digitally, and with analog keys you may want shorter `[ramps.vehicle]`.
+
+The keyboard's hidraw nodes need a udev rule so your user can open them:
+
+```fish
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="3151", ATTRS{idProduct}=="502d", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-epomaker-he68.rules
+sudo udevadm control --reload; sudo udevadm trigger --subsystem-match=hidraw
+```
+
+Run `aimlink --analog-monitor` to see the travel of each key live. Notes:
+
+- Closing the Actuation Test in the EPOMAKER Hub turns the stream off for
+  every app. Keys pressed past actuation still release normally, but a key
+  held only part way could stay pressed until touched again, so keep the Hub
+  closed while playing.
+- Only keys on the number, Q, A and space rows have a known position; other
+  models or keys need their matrix positions added in `src/adapters/he68.rs`.
+  Contributions for other analog keyboards are welcome.
 
 ## Tuning the aim
 
@@ -145,7 +164,7 @@ The code follows a ports-and-adapters layout:
 | `src/domain/` | Pure logic: gamepad state, aim curve, bindings and layers, input mapper |
 | `src/ports.rs` | `InputSource`, `VirtualPad` and `Clock` contracts |
 | `src/app.rs` | Runtime loop: capture toggle, fixed tick, publish on change |
-| `src/adapters/` | evdev input, uinput gamepad and TOML configuration |
+| `src/adapters/` | evdev input, HE68 analog keys, uinput gamepad, notifications and TOML configuration |
 | `src/main.rs` | Command line and wiring |
 | `config/default.toml` | Built-in configuration |
 

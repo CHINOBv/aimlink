@@ -1,16 +1,12 @@
 //! Keyboards and mice read from `/dev/input/event*`.
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use evdev::{Device, EventSummary, KeyCode, RelativeAxisCode};
-use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::domain::input::{InputCode, InputEvent};
-use crate::ports::InputSource;
 
 /// Kind of physical device this program can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +69,7 @@ impl EvdevInput {
         Ok(Self { devices })
     }
 
-    fn read_ready(&mut self, ready: &[usize]) -> Vec<InputEvent> {
+    pub(crate) fn read_ready(&mut self, ready: &[usize]) -> Vec<InputEvent> {
         let mut events = Vec::new();
         let mut lost = Vec::new();
 
@@ -96,34 +92,16 @@ impl EvdevInput {
     }
 }
 
-impl InputSource for EvdevInput {
-    fn poll(&mut self, timeout: Duration) -> anyhow::Result<Vec<InputEvent>> {
-        if self.devices.is_empty() {
-            bail!("every input device was disconnected");
-        }
-
-        let ready: Vec<usize> = {
-            let mut fds: Vec<PollFd> = self
-                .devices
-                .iter()
-                .map(|open| PollFd::new(open.device.as_fd(), PollFlags::POLLIN))
-                .collect();
-            match poll(&mut fds, timeout_millis(timeout)) {
-                Ok(_) => {}
-                Err(Errno::EINTR) => return Ok(Vec::new()),
-                Err(error) => return Err(error).context("cannot wait for input"),
-            }
-            fds.iter()
-                .enumerate()
-                .filter(|(_, fd)| fd.revents().is_some_and(|flags| !flags.is_empty()))
-                .map(|(index, _)| index)
-                .collect()
-        };
-
-        Ok(self.read_ready(&ready))
+impl EvdevInput {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.devices.is_empty()
     }
 
-    fn set_captured(&mut self, captured: bool) -> anyhow::Result<()> {
+    pub(crate) fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.devices.iter().map(|open| open.device.as_fd())
+    }
+
+    pub(crate) fn set_captured(&mut self, captured: bool) -> anyhow::Result<()> {
         for open in &mut self.devices {
             let result = if captured {
                 open.device.grab()
@@ -242,12 +220,6 @@ fn translate(event: evdev::InputEvent) -> Option<InputEvent> {
     }
 }
 
-/// Rounds up so a sub-millisecond wait never turns into a busy loop.
-fn timeout_millis(timeout: Duration) -> PollTimeout {
-    let millis = timeout.as_micros().div_ceil(1000);
-    PollTimeout::from(u16::try_from(millis).unwrap_or(u16::MAX))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,18 +293,5 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(unreadable, vec![locked]);
-    }
-
-    #[test]
-    fn timeouts_round_up_to_whole_milliseconds() {
-        assert_eq!(timeout_millis(Duration::ZERO), PollTimeout::from(0u16));
-        assert_eq!(
-            timeout_millis(Duration::from_micros(1)),
-            PollTimeout::from(1u16)
-        );
-        assert_eq!(
-            timeout_millis(Duration::from_micros(4_000)),
-            PollTimeout::from(4u16)
-        );
     }
 }

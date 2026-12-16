@@ -8,6 +8,8 @@ use evdev::KeyCode;
 use aimlink::adapters::config::{self, DEFAULT_CONFIG, Profile};
 use aimlink::adapters::desktop_notifier::DesktopNotifier;
 use aimlink::adapters::evdev_input::{self, EvdevInput};
+use aimlink::adapters::he68::{self, AnalogSettings, He68Analog};
+use aimlink::adapters::merged_input::MergedInput;
 use aimlink::adapters::uinput_pad::UinputPad;
 use aimlink::app::{Ports, Runtime};
 use aimlink::domain::mapper::Mapper;
@@ -25,6 +27,7 @@ Usage:
   aimlink --list-devices        show the keyboards and mice that can be used
   aimlink --list-keys           show every input name accepted in the config
   aimlink --test-pad            create the gamepad and spin its right stick for a few seconds
+  aimlink --analog-monitor      show live key travel of an EPOMAKER HE68 keyboard
   aimlink --print-default-config
   aimlink --help
 
@@ -35,6 +38,7 @@ enum Command {
     ListDevices,
     ListKeys,
     TestPad,
+    AnalogMonitor,
     PrintDefaultConfig,
     Help,
 }
@@ -69,6 +73,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::TestPad => test_pad(),
+        Command::AnalogMonitor => analog_monitor(),
         Command::PrintDefaultConfig => {
             print!("{DEFAULT_CONFIG}");
             Ok(())
@@ -89,6 +94,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command>
         Some("--list-devices") => Command::ListDevices,
         Some("--list-keys") => Command::ListKeys,
         Some("--test-pad") => Command::TestPad,
+        Some("--analog-monitor") => Command::AnalogMonitor,
         Some("--print-default-config") => Command::PrintDefaultConfig,
         Some("-h" | "--help") => Command::Help,
         Some(other) => bail!("unknown argument `{other}`\n\n{USAGE}"),
@@ -102,7 +108,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command>
 fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let profile = load_profile(config_path)?;
     let pad = UinputPad::create()?;
-    let input = EvdevInput::open(&profile.device_filter)?;
+    let devices = EvdevInput::open(&profile.device_filter)?;
+    let analog = if profile.analog.enabled {
+        He68Analog::open(profile.analog.clone()).unwrap_or_else(|error| {
+            log::warn!("analog keys disabled: {error:#}");
+            None
+        })
+    } else {
+        None
+    };
+    let input = MergedInput::new(devices, analog);
     let mapper = profile.ramps.into_iter().fold(
         Mapper::new(profile.bindings, profile.aim),
         |mapper, (layer, ramp)| mapper.with_ramps(layer, ramp),
@@ -158,4 +173,30 @@ fn test_pad() -> anyhow::Result<()> {
         std::thread::sleep(FRAME);
     }
     pad.publish(&PadState::NEUTRAL)
+}
+
+/// Prints the travel of every key pressed on an HE68, to check which keys it
+/// reports and how deep they go.
+fn analog_monitor() -> anyhow::Result<()> {
+    let mut keyboard = He68Analog::open(AnalogSettings::default())?
+        .context("no EPOMAKER HE68 found (is it connected by USB?)")?;
+    println!("Press keys on the HE68 (Ctrl+C to quit).");
+    loop {
+        let mut fds = [nix::poll::PollFd::new(
+            keyboard.fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        nix::poll::poll(&mut fds, nix::poll::PollTimeout::NONE)?;
+        let readings = keyboard.read_raw().context("the HE68 was disconnected")?;
+        for (index, travel) in readings {
+            let name = he68::key_at(index).map_or_else(
+                || "unmapped".to_owned(),
+                |code| format!("{:?}", KeyCode::new(code.0)),
+            );
+            println!(
+                "{index:#04x} {name:<16} {:.2} mm",
+                f32::from(travel) / 100.0
+            );
+        }
+    }
 }

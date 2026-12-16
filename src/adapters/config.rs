@@ -9,6 +9,7 @@ use evdev::KeyCode;
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::he68::{AnalogSettings, AnalogSettingsError};
 use crate::app::RuntimeSettings;
 use crate::domain::aim::{AimSettings, AimSettingsError};
 use crate::domain::binding::{Action, Bindings, BindingsError, LayerId};
@@ -33,6 +34,8 @@ pub struct Profile {
     pub notifications: bool,
     /// Trigger and steering ramps per layer.
     pub ramps: Vec<(LayerId, RampSettings)>,
+    /// Pressure-sensitive keys of an HE68 keyboard.
+    pub analog: AnalogSettings,
 }
 
 #[derive(Debug, Error)]
@@ -58,6 +61,8 @@ pub enum ConfigError {
     ToggleKeyBound(String),
     #[error(transparent)]
     Aim(#[from] AimSettingsError),
+    #[error("analog: {0}")]
+    Analog(#[from] AnalogSettingsError),
     #[error("ramps.{layer}: {source}")]
     Ramp {
         layer: String,
@@ -86,6 +91,8 @@ struct RawConfig {
     layers: BTreeMap<String, BTreeMap<String, RawActions>>,
     #[serde(default)]
     ramps: BTreeMap<String, RawRamp>,
+    #[serde(default)]
+    analog: RawAnalog,
 }
 
 /// Ramp durations in milliseconds; omitted fields respond immediately.
@@ -182,6 +189,44 @@ struct RawDevices {
     include: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAnalog {
+    enabled: bool,
+    keys: Vec<String>,
+    deadzone_mm: f32,
+    full_travel_mm: f32,
+}
+
+impl Default for RawAnalog {
+    fn default() -> Self {
+        let defaults = AnalogSettings::default();
+        Self {
+            enabled: defaults.enabled,
+            keys: ["KEY_W", "KEY_A", "KEY_S", "KEY_D"]
+                .map(str::to_owned)
+                .to_vec(),
+            deadzone_mm: defaults.deadzone_mm,
+            full_travel_mm: defaults.full_travel_mm,
+        }
+    }
+}
+
+fn build_analog(raw: &RawAnalog) -> Result<AnalogSettings, ConfigError> {
+    let settings = AnalogSettings {
+        enabled: raw.enabled,
+        keys: raw
+            .keys
+            .iter()
+            .map(|name| parse_input(name))
+            .collect::<Result<_, _>>()?,
+        deadzone_mm: raw.deadzone_mm,
+        full_travel_mm: raw.full_travel_mm,
+    };
+    settings.validate()?;
+    Ok(settings)
+}
+
 /// Default location: `$XDG_CONFIG_HOME/aimlink/config.toml`, falling back to
 /// `~/.config/aimlink/config.toml`.
 pub fn default_path() -> Option<PathBuf> {
@@ -215,6 +260,7 @@ pub fn parse(text: &str) -> Result<Profile, ConfigError> {
         return Err(ConfigError::ToggleKeyBound(raw.capture_toggle));
     }
     let ramps = build_ramps(&raw.ramps, &bindings)?;
+    let analog = build_analog(&raw.analog)?;
 
     Ok(Profile {
         runtime: RuntimeSettings {
@@ -226,6 +272,7 @@ pub fn parse(text: &str) -> Result<Profile, ConfigError> {
         device_filter: raw.devices.include,
         notifications: raw.notifications,
         ramps,
+        analog,
     })
 }
 
@@ -576,6 +623,26 @@ mod tests {
         assert!(matches!(
             parse("[layers.car]\nKEY_W = \"r2\"\n[ramps.car]\nsteer_rise_ms = 9000").unwrap_err(),
             ConfigError::Ramp { layer, .. } if layer == "car"
+        ));
+    }
+
+    #[test]
+    fn analog_keys_default_to_wasd_and_can_be_changed() {
+        let defaults = parse("").unwrap().analog;
+        let custom = parse("[analog]\nkeys = [\"KEY_W\"]\ndeadzone_mm = 0.5")
+            .unwrap()
+            .analog;
+
+        assert_eq!(defaults, AnalogSettings::default());
+        assert_eq!(custom.keys, vec![InputCode(17)]);
+        assert_eq!(custom.deadzone_mm, 0.5);
+    }
+
+    #[test]
+    fn analog_keys_without_a_known_position_are_rejected() {
+        assert!(matches!(
+            parse("[analog]\nkeys = [\"KEY_Z\"]").unwrap_err(),
+            ConfigError::Analog(AnalogSettingsError::UnknownKey(44))
         ));
     }
 }
