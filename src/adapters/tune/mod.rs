@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-pub use model::{FIELDS, Field, FieldValue, Kind, Tuner};
+pub use model::{BASE_LAYER, FIELDS, Field, FieldValue, Kind, LayerBindings, Tuner};
 
 use super::config::DEFAULT_CONFIG;
 
@@ -41,15 +41,7 @@ enum Command {
 impl TuneApp {
     /// Opens `path`, creating it from the defaults when it does not exist.
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()));
-            }
-        };
-        let tuner =
-            Tuner::new(&text).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        let tuner = open_tuner(&path)?;
         Ok(Self {
             path,
             tuner,
@@ -92,6 +84,19 @@ impl TuneApp {
     }
 }
 
+/// Reads the config at `path` for editing; a missing file starts from the
+/// built-in defaults and is created on the first save.
+pub(crate) fn open_tuner(path: &Path) -> anyhow::Result<Tuner> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    Tuner::new(&text).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+}
+
 fn command_for(code: KeyCode, modifiers: KeyModifiers) -> Command {
     let big = if modifiers.contains(KeyModifiers::SHIFT) {
         10
@@ -115,7 +120,7 @@ fn command_for(code: KeyCode, modifiers: KeyModifiers) -> Command {
 
 /// Writes through a temporary file so a running aimlink never reads a
 /// half-written config.
-fn save(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
     let temporary = path.with_extension("toml.tmp");
     let result = path
         .parent()

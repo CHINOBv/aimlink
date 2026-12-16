@@ -1,7 +1,7 @@
 //! Tuning values shown by `aimlink --tune`, edited inside the TOML document
 //! so the user's comments and layout survive.
 
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::adapters::config::{self, DEFAULT_CONFIG};
 
@@ -179,6 +179,17 @@ pub enum FieldValue {
     Bool(bool),
 }
 
+/// The bindings of one layer; `"base"` is the `[bindings]` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerBindings {
+    pub layer: String,
+    /// Input name and its actions, in file order.
+    pub inputs: Vec<(String, Vec<String>)>,
+}
+
+/// Name the UI and the API use for the `[bindings]` table.
+pub const BASE_LAYER: &str = "base";
+
 /// The config being tuned, plus the defaults for values it leaves out.
 #[derive(Debug, Clone)]
 pub struct Tuner {
@@ -267,15 +278,164 @@ impl Tuner {
         }
     }
 
+    /// Sets a value outright, clamped to the field's range (and rounded to
+    /// its decimals). A value of the wrong type for the field is refused.
+    pub fn set_value(&mut self, field: &Field, value: FieldValue) -> Result<(), String> {
+        let value = match (value, field.kind) {
+            (
+                FieldValue::Float(value),
+                Kind::Float {
+                    min, max, decimals, ..
+                },
+            ) if value.is_finite() => {
+                let scale = 10f64.powi(decimals);
+                FieldValue::Float((value.clamp(min, max) * scale).round() / scale)
+            }
+            (FieldValue::Int(value), Kind::Int { min, max, .. }) => {
+                FieldValue::Int(value.clamp(min, max))
+            }
+            (FieldValue::Bool(value), Kind::Bool) => FieldValue::Bool(value),
+            _ => return Err(format!("{} needs a different kind of value", field.label)),
+        };
+        self.set(field, value)
+    }
+
+    /// Every layer's bindings: `base` first, then the `[layers.*]` tables.
+    pub fn bindings(&self) -> Vec<LayerBindings> {
+        let base = self
+            .doc
+            .get("bindings")
+            .and_then(Item::as_table_like)
+            .map(inputs_of)
+            .unwrap_or_default();
+        let layers = self
+            .doc
+            .get("layers")
+            .and_then(Item::as_table_like)
+            .into_iter()
+            .flat_map(|layers| layers.iter())
+            .filter_map(|(name, item)| {
+                item.as_table_like().map(|table| LayerBindings {
+                    layer: name.to_owned(),
+                    inputs: inputs_of(table),
+                })
+            });
+        std::iter::once(LayerBindings {
+            layer: BASE_LAYER.to_owned(),
+            inputs: base,
+        })
+        .chain(layers)
+        .collect()
+    }
+
+    /// Binds `input` to `actions` in `layer` (`base` or an existing layer).
+    /// One action is written as a string, several as an array, none removes
+    /// the input. An existing entry keeps its place, comments and spacing.
+    pub fn set_binding(
+        &mut self,
+        layer: &str,
+        input: &str,
+        actions: &[String],
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            if actions.is_empty() && layer == BASE_LAYER && doc.get("bindings").is_none() {
+                return Ok(());
+            }
+            let table = layer_table(doc, layer)?;
+            if actions.is_empty() {
+                table.remove(input);
+            } else {
+                replace_in_place(table, input, actions_item(actions));
+            }
+            Ok(())
+        })
+    }
+
     fn set(&mut self, field: &Field, value: FieldValue) -> Result<(), String> {
+        self.edit(|doc| {
+            write(doc, field, value);
+            Ok(())
+        })
+    }
+
+    /// Runs `change` on the document and keeps it only if the result is a
+    /// config the real parser accepts; otherwise the old text comes back.
+    fn edit(
+        &mut self,
+        change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    ) -> Result<(), String> {
         let previous = self.doc.clone();
-        write(&mut self.doc, field, value);
-        config::parse(&self.doc.to_string())
-            .map(|_| ())
-            .map_err(|error| {
-                self.doc = previous;
-                error.to_string()
-            })
+        let result = change(&mut self.doc).and_then(|()| {
+            config::parse(&self.doc.to_string())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        if result.is_err() {
+            self.doc = previous;
+        }
+        result
+    }
+}
+
+/// The `input -> actions` entries of a bindings table.
+fn inputs_of(table: &dyn TableLike) -> Vec<(String, Vec<String>)> {
+    table
+        .iter()
+        .map(|(input, item)| {
+            let actions = match item.as_value() {
+                Some(value) => match value.as_array() {
+                    Some(array) => array
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_owned)
+                        .collect(),
+                    None => value.as_str().map(str::to_owned).into_iter().collect(),
+                },
+                None => Vec::new(),
+            };
+            (input.to_owned(), actions)
+        })
+        .collect()
+}
+
+/// The table that holds `layer`'s bindings, creating `[bindings]` on demand.
+/// Other layers must already exist: a layer is a design decision, not
+/// something a single key press should conjure.
+fn layer_table<'a>(doc: &'a mut DocumentMut, layer: &str) -> Result<&'a mut dyn TableLike, String> {
+    let item = if layer == BASE_LAYER {
+        doc.as_table_mut()
+            .entry("bindings")
+            .or_insert_with(|| Item::Table(Table::new()))
+    } else {
+        doc.get_mut("layers")
+            .and_then(|layers| layers.as_table_like_mut())
+            .and_then(|layers| layers.get_mut(layer))
+            .ok_or_else(|| format!("unknown layer `{layer}`"))?
+    };
+    item.as_table_like_mut()
+        .ok_or_else(|| format!("`{layer}` is not a table in the config"))
+}
+
+fn actions_item(actions: &[String]) -> Item {
+    match actions {
+        [single] => toml_edit::value(single.as_str()),
+        many => toml_edit::value(many.iter().map(String::as_str).collect::<Array>()),
+    }
+}
+
+/// Replaces `key`'s value, keeping the decor (spacing, trailing comment) of
+/// the old one; the key itself keeps the comment lines above it.
+fn replace_in_place(table: &mut dyn TableLike, key: &str, mut new: Item) {
+    match table.get_mut(key) {
+        Some(existing) => {
+            if let (Some(old), Some(fresh)) = (existing.as_value(), new.as_value_mut()) {
+                *fresh.decor_mut() = old.decor().clone();
+            }
+            *existing = new;
+        }
+        None => {
+            table.insert(key, new);
+        }
     }
 }
 
@@ -430,5 +590,159 @@ mod tests {
                 field.label
             );
         }
+    }
+
+    const BINDINGS: &str = "\
+# base layout
+[bindings]
+# forward
+KEY_W = \"left_stick_up\" # walk
+KEY_F = [\"triangle\", \"r1\"]
+
+[layers.vehicle]
+KEY_W = \"r2\"
+";
+
+    fn actions(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn bindings_list_base_first_then_layers_in_file_order() {
+        let tuner = Tuner::new(BINDINGS).unwrap();
+
+        let layers = tuner.bindings();
+
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].layer, "base");
+        assert_eq!(
+            layers[0].inputs,
+            vec![
+                ("KEY_W".to_owned(), actions(&["left_stick_up"])),
+                ("KEY_F".to_owned(), actions(&["triangle", "r1"])),
+            ]
+        );
+        assert_eq!(layers[1].layer, "vehicle");
+        assert_eq!(
+            layers[1].inputs,
+            vec![("KEY_W".to_owned(), actions(&["r2"]))]
+        );
+    }
+
+    #[test]
+    fn base_is_listed_even_without_a_bindings_table() {
+        let layers = Tuner::new("").unwrap().bindings();
+
+        assert_eq!(layers.len(), 1);
+        assert_eq!(
+            (layers[0].layer.as_str(), layers[0].inputs.len()),
+            ("base", 0)
+        );
+    }
+
+    #[test]
+    fn one_action_is_a_string_and_several_are_an_array() {
+        let mut tuner = Tuner::new(BINDINGS).unwrap();
+
+        tuner
+            .set_binding("base", "KEY_E", &actions(&["circle"]))
+            .unwrap();
+        tuner
+            .set_binding("base", "KEY_Q", &actions(&["l1", "l2"]))
+            .unwrap();
+
+        let text = tuner.text();
+        assert!(text.contains("KEY_E = \"circle\""), "{text}");
+        assert!(text.contains("KEY_Q = [\"l1\", \"l2\"]"), "{text}");
+    }
+
+    #[test]
+    fn replacing_a_binding_keeps_comments_and_position() {
+        let mut tuner = Tuner::new(BINDINGS).unwrap();
+
+        tuner
+            .set_binding("base", "KEY_W", &actions(&["cross"]))
+            .unwrap();
+
+        assert_eq!(
+            tuner.text(),
+            BINDINGS.replace("\"left_stick_up\"", "\"cross\"")
+        );
+    }
+
+    #[test]
+    fn no_actions_removes_the_input_and_keeps_the_rest() {
+        let mut tuner = Tuner::new(BINDINGS).unwrap();
+
+        tuner.set_binding("base", "KEY_F", &[]).unwrap();
+        tuner.set_binding("base", "KEY_NOT_THERE", &[]).unwrap();
+
+        let text = tuner.text();
+        assert!(!text.contains("KEY_F ="), "{text}");
+        assert!(
+            text.contains("# forward\nKEY_W = \"left_stick_up\" # walk"),
+            "{text}"
+        );
+        assert!(text.contains("[layers.vehicle]"), "{text}");
+    }
+
+    #[test]
+    fn layer_bindings_are_edited_in_their_own_table() {
+        let mut tuner = Tuner::new(BINDINGS).unwrap();
+
+        tuner
+            .set_binding("vehicle", "KEY_SPACE", &actions(&["r1"]))
+            .unwrap();
+        tuner.set_binding("vehicle", "KEY_W", &[]).unwrap();
+
+        let layers = tuner.bindings();
+        assert_eq!(
+            layers[1].inputs,
+            vec![("KEY_SPACE".to_owned(), actions(&["r1"]))]
+        );
+        assert_eq!(layers[0].inputs.len(), 2);
+    }
+
+    #[test]
+    fn bad_bindings_are_refused_and_reverted() {
+        let mut tuner = Tuner::new(BINDINGS).unwrap();
+        let text = tuner.text();
+
+        let unknown_layer = tuner.set_binding("boat", "KEY_A", &actions(&["cross"]));
+        let unknown_input = tuner.set_binding("base", "KEY_NOPE", &actions(&["cross"]));
+        let unknown_action = tuner.set_binding("base", "KEY_A", &actions(&["jump"]));
+
+        assert!(unknown_layer.unwrap_err().contains("boat"));
+        assert!(unknown_input.unwrap_err().contains("KEY_NOPE"));
+        assert!(unknown_action.unwrap_err().contains("jump"));
+        assert_eq!(tuner.text(), text);
+    }
+
+    #[test]
+    fn absolute_values_are_clamped_and_rounded() {
+        let mut tuner = Tuner::new("[aim]\nsensitivity = 0.3 # tuned\n").unwrap();
+
+        tuner
+            .set_value(field(SENSITIVITY), FieldValue::Float(99.0))
+            .unwrap();
+        assert_eq!(tuner.value(field(SENSITIVITY)), FieldValue::Float(5.0));
+        tuner
+            .set_value(field(SENSITIVITY), FieldValue::Float(0.1234))
+            .unwrap();
+
+        assert_eq!(tuner.text(), "[aim]\nsensitivity = 0.12 # tuned\n");
+    }
+
+    #[test]
+    fn absolute_values_of_the_wrong_type_or_invalid_are_refused() {
+        let mut tuner = Tuner::new("").unwrap();
+        let text = tuner.text();
+
+        let wrong = tuner.set_value(field("Invert Y"), FieldValue::Float(1.0));
+        let invalid = tuner.set_value(field("Steering build-up (ms)"), FieldValue::Int(50));
+
+        assert!(wrong.is_err());
+        assert!(invalid.unwrap_err().contains("vehicle"));
+        assert_eq!(tuner.text(), text);
     }
 }

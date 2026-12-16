@@ -357,6 +357,19 @@ pub const WHEEL_INPUTS: [(&str, InputCode); 2] = [
     ("WHEEL_DOWN", InputCode::WHEEL_DOWN),
 ];
 
+/// Highest key code defined by the Linux input subsystem (`KEY_MAX`).
+const LINUX_KEY_MAX: u16 = 0x2ff;
+
+/// Every input name the config accepts: `KEY_*` and `BTN_*` codes plus the
+/// mouse wheel directions.
+pub fn input_names() -> Vec<String> {
+    (0..=LINUX_KEY_MAX)
+        .map(|code| format!("{:?}", KeyCode::new(code)))
+        .filter(|name| name.starts_with("KEY_") || name.starts_with("BTN_"))
+        .chain(WHEEL_INPUTS.map(|(name, _)| name.to_owned()))
+        .collect()
+}
+
 fn parse_input(name: &str) -> Result<InputCode, ConfigError> {
     if let Some((_, code)) = WHEEL_INPUTS.iter().find(|(wheel, _)| *wheel == name) {
         return Ok(*code);

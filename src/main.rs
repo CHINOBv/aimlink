@@ -12,13 +12,11 @@ use aimlink::adapters::evdev_input::{self, EvdevInput};
 use aimlink::adapters::he68::{self, AnalogSettings, He68Analog};
 use aimlink::adapters::merged_input::MergedInput;
 use aimlink::adapters::tune;
+use aimlink::adapters::ui_server;
 use aimlink::adapters::uinput_pad::UinputPad;
 use aimlink::app::{Ports, Runtime, Settings};
 use aimlink::domain::pad::{PadState, StickVector};
 use aimlink::ports::{LogNotifier, Notifier, SystemClock, VirtualPad};
-
-/// Highest key code defined by the Linux input subsystem (`KEY_MAX`).
-const LINUX_KEY_MAX: u16 = 0x2ff;
 
 const USAGE: &str = "\
 aimlink - keyboard and mouse as a virtual gamepad (mouse = right stick)
@@ -31,6 +29,9 @@ Usage:
   aimlink --analog-monitor      show live key travel of an EPOMAKER HE68 keyboard
   aimlink --tune [<path>]       adjust aim, driving and analog settings in a terminal UI;
                                 a running aimlink applies each change at once
+  aimlink --ui [<path>]         edit key bindings on a 3D gamepad and tune settings in the
+                                browser (local page on 127.0.0.1, opened with xdg-open;
+                                set AIMLINK_NO_OPEN=1 to only print the URL)
   aimlink --print-default-config
   aimlink --help
 
@@ -43,6 +44,7 @@ enum Command {
     TestPad,
     AnalogMonitor,
     Tune { config: Option<PathBuf> },
+    Ui { config: Option<PathBuf> },
     PrintDefaultConfig,
     Help,
 }
@@ -70,10 +72,8 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::ListKeys => {
-            (0..=LINUX_KEY_MAX)
-                .map(|code| format!("{:?}", KeyCode::new(code)))
-                .filter(|name| name.starts_with("KEY_") || name.starts_with("BTN_"))
-                .chain(config::WHEEL_INPUTS.map(|(name, _)| name.to_owned()))
+            config::input_names()
+                .iter()
                 .for_each(|name| println!("{name}"));
             Ok(())
         }
@@ -84,6 +84,12 @@ fn run() -> anyhow::Result<()> {
                 .or_else(config::default_path)
                 .context("cannot find the config directory; pass a path to --tune")?;
             tune::run(path)
+        }
+        Command::Ui { config } => {
+            let path = config
+                .or_else(config::default_path)
+                .context("cannot find the config directory; pass a path to --ui")?;
+            ui_server::run(path)
         }
         Command::PrintDefaultConfig => {
             print!("{DEFAULT_CONFIG}");
@@ -107,6 +113,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command>
         Some("--test-pad") => Command::TestPad,
         Some("--analog-monitor") => Command::AnalogMonitor,
         Some("--tune") => Command::Tune {
+            config: args.next().map(PathBuf::from),
+        },
+        Some("--ui") => Command::Ui {
             config: args.next().map(PathBuf::from),
         },
         Some("--print-default-config") => Command::PrintDefaultConfig,
