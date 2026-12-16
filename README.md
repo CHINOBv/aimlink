@@ -53,6 +53,7 @@ aimlink --config gta.toml     # run with a specific file
 aimlink --list-devices        # keyboards and mice it can use
 aimlink --list-keys           # input names accepted in the config
 aimlink --analog-monitor      # live key travel of an EPOMAKER HE68
+aimlink --tune                # terminal UI to tune aim, driving and analog keys
 aimlink --print-default-config > ~/.config/aimlink/config.toml
 ```
 
@@ -61,7 +62,9 @@ aimlink --print-default-config > ~/.config/aimlink/config.toml
 3. Release `F8` again to get them back.
 
 Changes saved to the config file apply while `aimlink` runs, so you can tune
-the aim mid-game; an invalid file keeps the previous settings and shows the
+the aim mid-game, by hand or with `aimlink --tune` in another terminal
+(↑/↓ select, ←/→ adjust, Shift for bigger steps, `r` resets, `q` quits; it
+keeps your comments); an invalid file keeps the previous settings and shows the
 error. Device choices (`[devices]`, `[analog]`) and `notifications` apply
 after a restart.
 

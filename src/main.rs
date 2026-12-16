@@ -11,6 +11,7 @@ use aimlink::adapters::desktop_notifier::DesktopNotifier;
 use aimlink::adapters::evdev_input::{self, EvdevInput};
 use aimlink::adapters::he68::{self, AnalogSettings, He68Analog};
 use aimlink::adapters::merged_input::MergedInput;
+use aimlink::adapters::tune;
 use aimlink::adapters::uinput_pad::UinputPad;
 use aimlink::app::{Ports, Runtime, Settings};
 use aimlink::domain::pad::{PadState, StickVector};
@@ -28,6 +29,8 @@ Usage:
   aimlink --list-keys           show every input name accepted in the config
   aimlink --test-pad            create the gamepad and spin its right stick for a few seconds
   aimlink --analog-monitor      show live key travel of an EPOMAKER HE68 keyboard
+  aimlink --tune [<path>]       adjust aim, driving and analog settings in a terminal UI;
+                                a running aimlink applies each change at once
   aimlink --print-default-config
   aimlink --help
 
@@ -39,6 +42,7 @@ enum Command {
     ListKeys,
     TestPad,
     AnalogMonitor,
+    Tune { config: Option<PathBuf> },
     PrintDefaultConfig,
     Help,
 }
@@ -75,6 +79,12 @@ fn run() -> anyhow::Result<()> {
         }
         Command::TestPad => test_pad(),
         Command::AnalogMonitor => analog_monitor(),
+        Command::Tune { config } => {
+            let path = config
+                .or_else(config::default_path)
+                .context("cannot find the config directory; pass a path to --tune")?;
+            tune::run(path)
+        }
         Command::PrintDefaultConfig => {
             print!("{DEFAULT_CONFIG}");
             Ok(())
@@ -96,6 +106,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command>
         Some("--list-keys") => Command::ListKeys,
         Some("--test-pad") => Command::TestPad,
         Some("--analog-monitor") => Command::AnalogMonitor,
+        Some("--tune") => Command::Tune {
+            config: args.next().map(PathBuf::from),
+        },
         Some("--print-default-config") => Command::PrintDefaultConfig,
         Some("-h" | "--help") => Command::Help,
         Some(other) => bail!("unknown argument `{other}`\n\n{USAGE}"),

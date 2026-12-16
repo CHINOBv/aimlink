@@ -6,4 +6,5 @@ pub mod desktop_notifier;
 pub mod evdev_input;
 pub mod he68;
 pub mod merged_input;
+pub mod tune;
 pub mod uinput_pad;
