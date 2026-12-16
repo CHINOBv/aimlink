@@ -142,18 +142,27 @@ button { cursor: pointer; }
 }
 .gp-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; outline-offset: -2px; }
 .gp-badges { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.gp-lines { position: absolute; inset: 0; }
+.gp-line { fill: none; stroke: rgba(152, 163, 179, 0.3); stroke-width: 1; }
+.gp-dot { fill: rgba(152, 163, 179, 0.5); }
+.gp-line.is-active { stroke: var(--accent); stroke-opacity: 0.9; }
+.gp-dot.is-active { fill: var(--accent); }
 .gp-badge {
   position: absolute; left: 0; top: 0; will-change: transform;
   display: inline-flex; gap: 2px; align-items: center;
   padding: 2px 4px; border-radius: var(--r-sm);
-  background: rgba(11, 14, 19, 0.86); border: 1px solid var(--line);
+  background: var(--raised); border: 1px solid var(--line);
   font: 600 11px/14px var(--mono); color: var(--text); white-space: nowrap;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
 }
-.gp-badge kbd { font: inherit; padding: 0 3px; }
+.gp-badge kbd { font: inherit; padding: 0 3px; background: none; border: 0; }
 .gp-badge kbd + kbd { border-left: 1px solid var(--line); }
-.gp-badge.is-hover, .gp-badge.is-selected { border-color: var(--accent); color: var(--accent); }
-.gp-badge.is-selected { background: rgba(35, 26, 10, 0.92); }
+.gp-badge.is-active { border-color: var(--accent); }
+.gp-badge.is-group { flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 8px; }
+.gp-title { font: 600 10px/12px var(--font); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
+.gp-row { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+.gp-row b { width: 14px; text-align: center; font-weight: 600; }
+.gp-row.is-active { color: var(--accent); }
+.gp-row.is-active kbd { color: var(--accent); }
 
 .parts-nav {
   display: flex; flex-wrap: wrap; gap: 8px 24px; padding: 12px 24px 16px;

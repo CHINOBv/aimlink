@@ -4,7 +4,8 @@
 import * as THREE from './vendor/three.module.min.js';
 
 const ACCENT = 0xf5b455;
-const TOP = 1.15; // y of the body's top surface
+const TOP = 1.2; // y of the shell's flat top
+const SURF = TOP + 0.08; // y of the dark facing the controls sit on
 
 /** Part catalogue: what the app shows in the panel and the 2D fallback list. */
 export const PARTS = [
@@ -62,34 +63,144 @@ function roundedRect(w, h, r) {
   return s;
 }
 
-/** Extrusion lying in the XZ plane, sitting on y=0, rising to depth + 2*bevel. */
-function slab(shape, depth, bevel = 0.04) {
+/** Gentle dome of the top surface, in world units of height at (x, z); zero at the rim. */
+const dome = (x, z) => 0.09 * Math.max(0, 1 - (x / 5.2) ** 2 - ((z + 0.3) / 3.3) ** 2);
+
+/**
+ * Extrusion lying in the XZ plane, sitting on y=0, rising to depth + 2*bevel.
+ * opts.offset grows the outline, opts.dome = weight(y) -> 0..1 bulges the top by `dome`.
+ */
+function slab(shape, depth, bevel = 0.04, segments = 4, opts = {}) {
   const g = new THREE.ExtrudeGeometry(shape, {
-    depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel,
-    bevelSegments: 4, curveSegments: 24,
+    depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelOffset: opts.offset || 0,
+    bevelSegments: segments, curveSegments: 32,
   });
   g.rotateX(-Math.PI / 2);
   g.translate(0, bevel, 0);
-  return g;
+  return segments >= 6 ? smoothNormals(g, opts) : g;
 }
 
-/** Body outline in world (x, z); shape y is -z after the slab's rotation. */
-function bodyShape() {
-  const P = (x, z) => new THREE.Vector2(x, -z);
+/**
+ * ExtrudeGeometry shades each face flat; weld coincident vertices so rounded bevels read smooth.
+ * With opts.dome the mesh is also subdivided so the top can be bent.
+ */
+function smoothNormals(g, opts = {}) {
+  const key = new Map();
+  const src = g.attributes.position;
+  let pos = [];
+  let index = [];
+  for (let i = 0; i < src.count; i++) {
+    const k = `${src.getX(i).toFixed(4)},${src.getY(i).toFixed(4)},${src.getZ(i).toFixed(4)}`;
+    if (!key.has(k)) { key.set(k, pos.length / 3); pos.push(src.getX(i), src.getY(i), src.getZ(i)); }
+    index.push(key.get(k));
+  }
+  if (opts.dome) {
+    for (let n = 0; n < (opts.subdivide || 3); n++) {
+      const cache = new Map();
+      const mid = (a, b) => {
+        const k = a < b ? `${a}_${b}` : `${b}_${a}`;
+        let m = cache.get(k);
+        if (m === undefined) {
+          m = pos.length / 3;
+          pos.push((pos[a * 3] + pos[b * 3]) / 2, (pos[a * 3 + 1] + pos[b * 3 + 1]) / 2, (pos[a * 3 + 2] + pos[b * 3 + 2]) / 2);
+          cache.set(k, m);
+        }
+        return m;
+      };
+      const out = [];
+      for (let i = 0; i < index.length; i += 3) {
+        const [a, b, c] = [index[i], index[i + 1], index[i + 2]];
+        const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+        out.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca);
+      }
+      index = out;
+    }
+    for (let i = 0; i < pos.length; i += 3) pos[i + 1] += dome(pos[i], pos[i + 2]) * opts.dome(pos[i + 1]);
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setIndex(index);
+  out.computeVertexNormals();
+  g.dispose();
+  return out;
+}
+
+/**
+ * Mirror-symmetric outline. `start` is the top centre (x=0) and `right` the bezier
+ * segments [c1, c2, end] running clockwise to the bottom centre; the left half is the mirror.
+ * Points are world (x, z); a shape's y is -z after the slab's rotation.
+ */
+function mirroredOutline(start, right) {
+  const P = ([x, z]) => new THREE.Vector2(x, -z);
+  const M = ([x, z]) => new THREE.Vector2(-x, -z);
   const s = new THREE.Shape();
-  const c = (a, b, e) => s.bezierCurveTo(a.x, a.y, b.x, b.y, e.x, e.y);
-  const m = P(-3.2, -2.55);
-  s.moveTo(m.x, m.y);
-  c(P(-1.5, -2.85), P(1.5, -2.85), P(3.2, -2.55));
-  c(P(4.6, -2.35), P(5.4, -1.2), P(5.4, 0.3));
-  c(P(5.4, 1.8), P(5.0, 3.2), P(4.4, 3.7));
-  c(P(3.8, 4.2), P(3.0, 4.0), P(2.8, 3.3));
-  c(P(2.6, 2.6), P(1.5, 2.3), P(0, 2.3));
-  c(P(-1.5, 2.3), P(-2.6, 2.6), P(-2.8, 3.3));
-  c(P(-3.0, 4.0), P(-3.8, 4.2), P(-4.4, 3.7));
-  c(P(-5.0, 3.2), P(-5.4, 1.8), P(-5.4, 0.3));
-  c(P(-5.4, -1.2), P(-4.6, -2.35), P(-3.2, -2.55));
+  const p0 = P(start);
+  s.moveTo(p0.x, p0.y);
+  for (const [a, b, e] of right) s.bezierCurveTo(...P(a).toArray(), ...P(b).toArray(), ...P(e).toArray());
+  for (let i = right.length - 1; i >= 0; i--) {
+    const [a, b] = right[i];
+    const from = i > 0 ? right[i - 1][2] : start;
+    s.bezierCurveTo(...M(b).toArray(), ...M(a).toArray(), ...M(from).toArray());
+  }
   return s;
+}
+
+/** Upper shell: one wide rounded form. The grips are tubes that blend into it. */
+const bodyShape = () => mirroredOutline([0, -2.55], [
+  [[1.9, -2.6], [3.6, -2.5], [4.3, -2.0]],
+  [[4.8, -1.5], [4.8, -0.2], [4.6, 0.8]],
+  [[4.5, 1.5], [3.9, 2.05], [3.0, 2.15]],
+  [[2.0, 2.25], [1.0, 1.85], [0, 1.85]],
+]);
+
+/** Dark centre facing that holds the touchpad, sticks and buttons. */
+const panelShape = () => mirroredOutline([0, -2.25], [
+  [[1.9, -2.25], [3.4, -2.2], [4.0, -1.8]],
+  [[4.45, -1.4], [4.45, -0.2], [4.25, 0.7]],
+  [[4.05, 1.3], [3.4, 1.75], [2.5, 1.8]],
+  [[1.6, 1.85], [0.8, 1.5], [0, 1.5]],
+]);
+
+/**
+ * Organic tube along a smooth path with a per-section elliptical profile, rounded at the end.
+ * `size(t)` returns [half-width, half-height]; width runs sideways, height along world up.
+ */
+function organicTube(points, size, { rings = 72, sides = 28, endCap = 0.1, startCap = 0 } = {}) {
+  const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal');
+  const pos = [];
+  const idx = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  const rounded = (t) => {
+    let k = 1;
+    if (endCap && t > 1 - endCap) k = Math.sqrt(Math.max(0, 1 - ((t - (1 - endCap)) / endCap) ** 2));
+    if (startCap && t < startCap) k = Math.min(k, Math.sqrt(Math.max(0, 1 - ((startCap - t) / startCap) ** 2)));
+    return k;
+  };
+  for (let i = 0; i <= rings; i++) {
+    const t = i / rings;
+    const p = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t);
+    const side = new THREE.Vector3().crossVectors(up, tan).normalize();
+    const lift = new THREE.Vector3().crossVectors(tan, side).normalize();
+    const [w, h] = size(t);
+    const k = rounded(t);
+    for (let j = 0; j < sides; j++) {
+      const a = (j / sides) * Math.PI * 2;
+      pos.push(...p.clone().addScaledVector(side, Math.cos(a) * w * k).addScaledVector(lift, Math.sin(a) * h * k).toArray());
+    }
+  }
+  for (let i = 0; i < rings; i++) {
+    for (let j = 0; j < sides; j++) {
+      const a = i * sides + j, b = i * sides + (j + 1) % sides;
+      const c = (i + 1) * sides + j, d = (i + 1) * sides + (j + 1) % sides;
+      idx.push(a, b, c, b, d, c); // counter-clockwise seen from outside
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
 }
 
 function glyphTexture(kind, color) {
@@ -97,7 +208,7 @@ function glyphTexture(kind, color) {
   c.width = c.height = 128;
   const g = c.getContext('2d');
   g.strokeStyle = color;
-  g.lineWidth = 11;
+  g.lineWidth = 9;
   g.lineJoin = g.lineCap = 'round';
   g.beginPath();
   if (kind === 'circle') g.arc(64, 64, 34, 0, Math.PI * 2);
@@ -157,25 +268,35 @@ function buildController() {
 
   const mk = (color, rough = 0.6, metal = 0.05) =>
     new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal, emissive: ACCENT, emissiveIntensity: 0 });
+  const shell = mk(0xdcdee3, 0.55, 0.03);       // light matte outer shell
+  const dark = mk(0x1c1f26, 0.5, 0.06);          // dark centre facing
+  const castAll = (m) => { m.castShadow = m.receiveShadow = true; return m; };
 
-  // Static body.
-  const bodyMat = mk(0x2b323d, 0.6, 0.04);
-  const body = new THREE.Mesh(slab(bodyShape(), 0.55, 0.3), bodyMat);
-  body.castShadow = body.receiveShadow = true;
-  root.add(body);
-  // A slightly lighter top plate gives the shell some depth.
-  const plate = new THREE.Mesh(slab(roundedRect(8.4, 3.2, 1.2), 0.02, 0.03), mk(0x313945, 0.5, 0.05));
-  plate.position.set(0, TOP - 0.02, -0.6);
-  plate.receiveShadow = true;
-  root.add(plate);
+  // Upper shell: rounded wide form, flat top at y = TOP.
+  root.add(castAll(new THREE.Mesh(slab(bodyShape(), 0.2, 0.5, 12, { dome: (y) => Math.min(1, Math.max(0, (y - 0.4) / 0.8)), subdivide: 4 }), shell)));
+  // Grips: long tapered tubes angling down and outward, flowing out of the shell.
+  for (const sx of [-1, 1]) {
+    const path = [[-3.4, 0.5, 0.6], [-4.0, 0.35, 1.9], [-4.3, -0.05, 3.0], [-4.3, -0.5, 3.85]]
+      .map(([x, y, z]) => new THREE.Vector3(sx * -x, y, z));
+    const grip = new THREE.Mesh(
+      organicTube(path, (t) => [1.0 - 0.68 * t ** 1.1, 0.52 - 0.2 * t], { endCap: 0.16 }), shell);
+    root.add(castAll(grip));
+  }
+  // Dark facing slightly proud of the shell.
+  const panel = castAll(new THREE.Mesh(slab(panelShape(), 0.02, 0.05, 6, { dome: () => 1, subdivide: 3 }), dark));
+  panel.position.y = TOP - 0.04;
+  root.add(panel);
+  // A slightly larger, darker-grey copy just beneath reads as the seam between shell and facing.
+  const seam = castAll(new THREE.Mesh(slab(panelShape(), 0.02, 0.05, 6, { offset: 0.06, dome: () => 1, subdivide: 3 }), mk(0x6d727c, 0.6, 0.05)));
+  seam.position.y = TOP - 0.07;
+  root.add(seam);
 
   /** Registers a part: a group at (x, y, z) whose meshes are clickable. */
-  function part(id, x, z, anchor, y = TOP) {
+  function part(id, x, z, y = SURF + dome(x, z)) {
     const group = new THREE.Group();
     group.position.set(x, y, z);
     root.add(group);
-    const p = { id, group, mats: [], halo: null, glow: 0, goal: 0,
-      anchor: new THREE.Vector3(x, TOP + 0.3, z).add(new THREE.Vector3(...anchor)) };
+    const p = { id, group, mats: [], halo: null, glow: 0, goal: 0, anchor: new THREE.Vector3() };
     parts.set(id, p);
     return {
       p,
@@ -202,72 +323,64 @@ function buildController() {
     };
   }
 
-  // Face buttons: cap + flat glyph.
-  const capProfile = [[0, 0], [0.4, 0], [0.43, 0.08], [0.41, 0.17], [0.34, 0.22], [0, 0.23]]
-    .map(([r, h]) => new THREE.Vector2(r, h));
-  const capGeo = new THREE.LatheGeometry(capProfile, 40);
-  const faces = [
-    ['triangle', 0, -1, '#46c28e'], ['circle', 1, 0, '#e8575f'],
-    ['cross', 0, 1, '#5b8def'], ['square', -1, 0, '#d98ac0'],
-  ];
-  for (const [id, dx, dz, color] of faces) {
-    const b = part(id, 3.25 + dx * 0.98, -0.75 + dz * 0.98, [dx * 0.78, 0, dz * 0.72]);
-    b.add(capGeo, mk(0x161b22, 0.5, 0.1));
+  // Face buttons: round dark caps with monochrome outlined glyphs.
+  const capGeo = new THREE.LatheGeometry([[0, 0], [0.37, 0], [0.4, 0.08], [0.38, 0.16], [0.31, 0.21], [0, 0.22]]
+    .map(([r, h]) => new THREE.Vector2(r, h)), 40);
+  const faces = [['triangle', 0, -1], ['circle', 1, 0], ['cross', 0, 1], ['square', -1, 0]];
+  for (const [id, dx, dz] of faces) {
+    const b = part(id, 3.25 + dx * 0.82, -0.5 + dz * 0.82);
+    b.add(capGeo, mk(0x0f1116, 0.4, 0.1));
     const glyph = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.62, 0.62),
-      new THREE.MeshBasicMaterial({ map: glyphTexture(id, color), transparent: true, depthWrite: false }),
+      new THREE.PlaneGeometry(0.58, 0.58),
+      new THREE.MeshBasicMaterial({ map: glyphTexture(id, '#c9ced6'), transparent: true, depthWrite: false }),
     );
     glyph.rotation.x = -Math.PI / 2;
-    glyph.position.y = 0.235;
+    glyph.position.y = 0.225;
     b.p.group.add(glyph);
-    b.halo(0.5);
+    b.halo(0.48);
   }
 
-  // D-pad: recessed well, hub, four arms with tiny arrow marks.
-  const dc = new THREE.Vector3(-3.25, TOP, -0.75);
-  const well = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.2, 0.04, 48), mk(0x14181e, 0.8));
-  well.position.set(dc.x, dc.y + 0.01, dc.z);
+  // D-pad: recessed cross with four separate arrow buttons.
+  const dc = new THREE.Vector3(-3.3, SURF + dome(-3.3, -0.5), -0.5);
+  const well = new THREE.Mesh(new THREE.CylinderGeometry(1.08, 1.08, 0.04, 48), mk(0x0d0f13, 0.8));
+  well.position.set(dc.x, dc.y + 0.005, dc.z);
   well.receiveShadow = true;
   root.add(well);
-  const armGeo = slab(roundedRect(0.66, 0.82, 0.16), 0.14, 0.05);
+  const armGeo = slab(roundedRect(0.6, 0.72, 0.16), 0.12, 0.05, 5);
   const arrowGeo = new THREE.ShapeGeometry(new THREE.Shape([
-    new THREE.Vector2(0, 0.14), new THREE.Vector2(0.13, -0.08), new THREE.Vector2(-0.13, -0.08)]));
-  const arms = [['dpad_up', 0, -1], ['dpad_right', 1, 0], ['dpad_down', 0, 1], ['dpad_left', -1, 0]];
-  for (const [id, dx, dz] of arms) {
-    const b = part(id, dc.x + dx * 0.62, dc.z + dz * 0.62, [dx * 0.95, 0, dz * 0.8]);
-    const mat = mk(0x1d232c, 0.5, 0.1);
-    b.add(armGeo, mat, [0, 0.0, 0], [0, dx ? Math.PI / 2 : 0, 0]);
-    const arrow = new THREE.Mesh(arrowGeo, new THREE.MeshBasicMaterial({ color: 0x66727f }));
-    arrow.rotation.order = 'YXZ'; // lay flat, then turn to point away from the hub
+    new THREE.Vector2(0, 0.13), new THREE.Vector2(0.12, -0.07), new THREE.Vector2(-0.12, -0.07)]));
+  for (const [id, dx, dz] of [['dpad_up', 0, -1], ['dpad_right', 1, 0], ['dpad_down', 0, 1], ['dpad_left', -1, 0]]) {
+    const b = part(id, dc.x + dx * 0.56, dc.z + dz * 0.56);
+    b.add(armGeo, mk(0x2a2f38, 0.5, 0.08), [0, 0, 0], [0, dx ? Math.PI / 2 : 0, 0]);
+    const arrow = new THREE.Mesh(arrowGeo, new THREE.MeshBasicMaterial({ color: 0xc9ced6 }));
+    arrow.rotation.order = 'YXZ';
     arrow.rotation.set(-Math.PI / 2, Math.atan2(-dx, -dz), 0);
-    arrow.position.set(dx * 0.1, 0.275, dz * 0.1);
+    arrow.position.set(dx * 0.1, 0.235, dz * 0.1);
     b.p.group.add(arrow);
   }
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.2, 32), mk(0x1d232c, 0.5, 0.1));
-  hub.position.set(dc.x, dc.y + 0.1, dc.z);
-  hub.castShadow = true;
-  root.add(hub);
 
-  // Sticks: dark well, a neck rising from it, and a raised cap with a dished top
-  // and a ring of small grip bumps that catches the key light.
-  const capProfile2 = [[0, 0.52], [0.28, 0.54], [0.5, 0.61], [0.63, 0.68], [0.7, 0.68], [0.75, 0.62], [0.76, 0.46], [0.7, 0.38], [0.5, 0.34], [0, 0.32]]
-    .map(([r, h]) => new THREE.Vector2(r, h))
-    .reverse(); // bottom to top so the lathe's faces point outward
-  const stickGeo = new THREE.LatheGeometry(capProfile2, 64);
+  // Sticks: dark well with a light ring, a neck, and a dished cap with a ring of grip bumps.
+  const capProfile = [[0, 0.52], [0.28, 0.54], [0.5, 0.61], [0.63, 0.68], [0.7, 0.68], [0.75, 0.62], [0.76, 0.46], [0.7, 0.38], [0.5, 0.34], [0, 0.32]]
+    .map(([r, h]) => new THREE.Vector2(r, h)).reverse();
+  const stickGeo = new THREE.LatheGeometry(capProfile, 64);
   const neckGeo = new THREE.CylinderGeometry(0.3, 0.38, 0.4, 32);
   const bumpGeo = new THREE.SphereGeometry(0.07, 10, 8);
+  const ringGeo = new THREE.TorusGeometry(0.93, 0.03, 8, 64);
   const BUMPS = 28;
-  for (const [id, sx] of [['left_stick', -1.95], ['right_stick', 1.95]]) {
-    const b = part(id, sx, 1.1, [0, 0, 1.45]);
-    const well = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.02, 0.12, 56), mk(0x11151a, 0.8));
-    well.position.set(sx, TOP + 0.01, 1.1);
-    well.receiveShadow = true;
-    root.add(well);
-    const capMat = mk(0x5b6676, 0.45, 0.05);
+  for (const [id, sx] of [['left_stick', -1.6], ['right_stick', 1.6]]) {
+    const b = part(id, sx, 0.95);
+    const well2 = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.94, 0.12, 56), mk(0x0b0d11, 0.8));
+    well2.position.set(sx, SURF + dome(sx, 0.95) + 0.01, 0.95);
+    well2.receiveShadow = true;
+    root.add(well2);
+    const ring = new THREE.Mesh(ringGeo, mk(0x9aa1ad, 0.4, 0.3));
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(sx, SURF + dome(sx, 0.95) + 0.06, 0.95);
+    root.add(ring);
+    const capMat = mk(0x4a5260, 0.45, 0.05);
     capMat.side = THREE.DoubleSide; // the dished top must render from any lathe winding
-    b.add(neckGeo, mk(0x1b2128, 0.7), [0, 0.2, 0]);
+    b.add(neckGeo, mk(0x15181e, 0.7), [0, 0.2, 0]);
     b.add(stickGeo, capMat);
-    // Grip ring: bumps around the cap's rim, not pickable on their own.
     const bumps = new THREE.InstancedMesh(bumpGeo, capMat, BUMPS);
     const m4 = new THREE.Matrix4();
     for (let i = 0; i < BUMPS; i++) {
@@ -277,39 +390,66 @@ function buildController() {
     }
     bumps.castShadow = true;
     b.p.group.add(bumps);
-    b.halo(1.02, [0, 0.1, 0]);
+    b.halo(0.97, [0, 0.1, 0]);
   }
 
-  // Shoulders: bumpers sit on the edge, triggers hang behind them, angled up.
+  // Shoulders: tubes hugging the top edge of each wing. Bumpers sit in front, triggers
+  // are larger and angled back above them.
   for (const [side, sx] of [['l', -1], ['r', 1]]) {
-    const bump = part(side + '1', sx * 3.5, -2.95, [sx * 1.15, 0, -0.1], 0.82);
-    bump.add(slab(roundedRect(2.5, 0.78, 0.3), 0.2, 0.06), mk(0x363f4b, 0.5, 0.1), [0, 0, 0], [0, sx * -0.12, 0]);
-    const trig = part(side + '2', sx * 3.75, -3.5, [sx * 1.0, 0, -0.35], 0.5);
-    trig.add(slab(roundedRect(2.1, 1.0, 0.4), 0.28, 0.1), mk(0x252c36, 0.55, 0.08), [0, 0, 0], [-0.55, sx * -0.12, 0]);
+    const mirror = (pts) => pts.map(([x, y, z]) => new THREE.Vector3(sx * x, y, z));
+    const bump = part(side + '1', 0, 0, 0);
+    bump.add(organicTube(mirror([[2.0, TOP + 0.0, -2.78], [3.0, TOP + 0.0, -2.82], [3.8, TOP - 0.1, -2.62], [4.25, TOP - 0.25, -2.25]]),
+      () => [0.22, 0.09], { endCap: 0.08, startCap: 0.08, rings: 56, sides: 16 }), mk(0xc3c7cf, 0.5, 0.05));
+    // Triggers sit behind and just below the bumpers; only their top edge and front face show.
+    const trig = part(side + '2', 0, 0, 0);
+    trig.add(organicTube(mirror([[1.9, TOP - 0.18, -3.4], [3.0, TOP - 0.17, -3.35], [3.85, TOP - 0.25, -3.1], [4.3, TOP - 0.42, -2.75]]),
+      () => [0.36, 0.2], { endCap: 0.08, startCap: 0.08, rings: 56, sides: 20 }), mk(0xe3e5e9, 0.5, 0.03));
   }
 
-  // Create / Options pills.
-  const pillGeo = slab(roundedRect(0.62, 0.24, 0.12), 0.06, 0.04);
+  // Create / Options pills beside the touchpad.
+  const pillGeo = slab(roundedRect(0.6, 0.22, 0.11), 0.05, 0.04, 4);
   for (const [id, sx] of [['create', -1], ['options', 1]]) {
-    const b = part(id, sx * 2.45, -2.05, [sx * 0.2, 0, -0.5]);
-    b.add(pillGeo, mk(0x39424e, 0.45, 0.1), [0, 0, 0], [0, sx * 0.5, 0]);
-    b.halo(0.42, [0, 0.14, 0]);
+    const b = part(id, sx * 2.4, -1.95);
+    b.add(pillGeo, mk(0x4a505b, 0.45, 0.1), [0, 0, 0], [0, sx * 0.4, 0]);
+    b.halo(0.4, [0, 0.14, 0]);
     b.p.halo.scale.set(1.0, 1.0, 0.55);
   }
 
-  // Home button: plain disc with a neutral ring, no logo.
-  const home = part('ps', 0, 1.0, [0, 0, 0.75]);
-  home.add(new THREE.CylinderGeometry(0.4, 0.42, 0.16, 40), mk(0x12161c, 0.4, 0.2), [0, 0.08, 0]);
-  const ringMark = new THREE.Mesh(new THREE.RingGeometry(0.17, 0.22, 32), new THREE.MeshBasicMaterial({ color: 0x8793a3 }));
+  // Home button: plain rounded disc, no logo. A small mute-style pill sits below it (inert).
+  const home = part('ps', 0, 0.3);
+  home.add(new THREE.CylinderGeometry(0.3, 0.32, 0.14, 40), mk(0x0f1116, 0.4, 0.2), [0, 0.07, 0]);
+  const ringMark = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.16, 32), new THREE.MeshBasicMaterial({ color: 0x8793a3 }));
   ringMark.rotation.x = -Math.PI / 2;
-  ringMark.position.y = 0.165;
+  ringMark.position.y = 0.145;
   home.p.group.add(ringMark);
-  home.halo(0.5, [0, 0.03, 0]);
+  home.halo(0.42, [0, 0.09, 0]);
+  const mute = new THREE.Mesh(slab(roundedRect(0.34, 0.14, 0.07), 0.03, 0.03, 3), mk(0x2a2f38, 0.5));
+  mute.position.set(0, SURF + dome(0, 0.92), 0.92);
+  root.add(mute);
 
-  // Touchpad.
-  const pad = part('touchpad', 0, -1.35, [0, 0, -1.05]);
-  pad.add(slab(roundedRect(3.0, 1.5, 0.28), 0.04, 0.03), mk(0x2e3641, 0.38, 0.12));
+  // Touchpad: large, slightly convex, with a soft light strip down both sides.
+  const pad = part('touchpad', 0, -1.3);
+  pad.add(slab(roundedRect(3.5, 1.6, 0.3), 0.03, 0.09, 6), mk(0x9da2ad, 0.4, 0.1));
+  for (const sx of [-1, 1]) {
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.03, 1.2), new THREE.MeshBasicMaterial({ color: 0xa9d1ff }));
+    strip.position.set(sx * 1.88, SURF + dome(sx * 1.88, -1.3) + 0.02, -1.3);
+    root.add(strip);
+  }
 
+  // Dot anchors (root-local). Parts the leader lines leave sideways get their outer edge,
+  // so the line never has to cross another control; the rest use the top centre.
+  const OUTER = new Set(['l1', 'l2', 'r1', 'r2', 'dpad_left', 'circle', 'left_stick', 'right_stick']);
+  const box = new THREE.Box3();
+  for (const p of parts.values()) {
+    box.setFromObject(p.group);
+    const cx = (box.min.x + box.max.x) / 2, cz = (box.min.z + box.max.z) / 2;
+    if (OUTER.has(p.id)) {
+      const left = cx < 0;
+      p.anchor.set(left ? box.min.x + 0.12 : box.max.x - 0.12, box.max.y - 0.05, cz);
+    } else {
+      p.anchor.set(cx, box.max.y, cz);
+    }
+  }
   return { root, parts, hitMeshes };
 }
 
@@ -334,6 +474,11 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
 
   const overlay = document.createElement('div');
   overlay.className = 'gp-badges';
+  const SVG = 'http://www.w3.org/2000/svg';
+  const lines = document.createElementNS(SVG, 'svg'); // leader lines from badges to their parts
+  lines.setAttribute('class', 'gp-lines');
+  lines.setAttribute('aria-hidden', 'true');
+  overlay.append(lines);
   container.append(overlay);
 
   const scene = new THREE.Scene();
@@ -344,9 +489,9 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
   key.position.set(4, 10, 6);
   key.castShadow = true;
   key.shadow.mapSize.set(2048, 2048);
-  Object.assign(key.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 30 });
-  key.shadow.bias = -0.0004;
-  key.shadow.normalBias = 0.03;
+  Object.assign(key.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 1, far: 32 });
+  key.shadow.bias = -0.001;
+  key.shadow.normalBias = 0.14;
   key.shadow.radius = 4;
   scene.add(key);
   const rim = new THREE.DirectionalLight(0x9db8e8, 1.3);
@@ -359,33 +504,55 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
   scene.add(rig);
 
   const blob = new THREE.Mesh(
-    new THREE.PlaneGeometry(15, 11),
+    new THREE.PlaneGeometry(17, 12),
     new THREE.MeshBasicMaterial({ map: blobShadowTexture(), transparent: true, opacity: 0.8, depthWrite: false }),
   );
   blob.rotation.x = -Math.PI / 2;
-  blob.position.set(0, -0.9, 0.5);
+  blob.position.set(0, -1.3, 0.6);
   scene.add(blob);
 
   const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
-  const target = new THREE.Vector3(0, 0.3, 0.2);
-  const view = { az: 0, el: 1.05, zoom: 1, tAz: 0, tEl: 1.05, tZoom: 1, fit: 18 };
-  const DEFAULT = { az: 0, el: 1.05, zoom: 1 };
+  const target = new THREE.Vector3(0, 0.2, 0.55);
+  const view = { az: 0, el: 0.66, zoom: 1, tAz: 0, tEl: 0.66, tZoom: 1, fit: 18 };
+  const DEFAULT = { az: 0, el: 0.66, zoom: 1 }; // ~38 degrees above the pad
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   let hoverId = null;
   let selectedId = null;
   let raf = 0;
   let disposed = false;
+  let bound = {}; // partId -> key labels, from setBadges
   let width = 0;
   let height = 0;
 
-  const badgeEls = new Map();
-  for (const p of parts.values()) {
+  // Callout units: one per part, except the D-pad and the face buttons, which share a
+  // single badge each so their leader lines never have to cross sibling controls.
+  const GROUPS = [
+    { id: 'dpad', title: 'D-pad', dot: 'dpad_left', parts: [['dpad_up', '↑'], ['dpad_right', '→'], ['dpad_down', '↓'], ['dpad_left', '←']] },
+    { id: 'face', title: 'Buttons', dot: 'circle', parts: [['triangle', '△'], ['circle', '○'], ['cross', '✕'], ['square', '□']] },
+  ];
+  const grouped = new Set(GROUPS.flatMap((g) => g.parts.map(([id]) => id)));
+  const ABOVE = new Set(['create', 'options', 'touchpad']); // badges in a row above the pad
+  const BELOW = new Set(['ps']);                            // and below it
+  const units = [];
+  const addUnit = (key, partIds, dotPart, kind) => {
     const el = document.createElement('span');
     el.className = 'gp-badge';
     el.hidden = true;
     overlay.append(el);
-    badgeEls.set(p.id, el);
+    const poly = document.createElementNS(SVG, 'polyline');
+    poly.setAttribute('class', 'gp-line');
+    const dot = document.createElementNS(SVG, 'circle');
+    dot.setAttribute('class', 'gp-dot');
+    dot.setAttribute('r', '2.5');
+    lines.append(poly, dot);
+    const u = { key, partIds, dotPart, kind, el, poly, dot, w: 0, h: 0 };
+    units.push(u);
+    return u;
+  };
+  for (const g of GROUPS) addUnit('g:' + g.id, g.parts.map(([id]) => id), g.dot, 'side').group = g;
+  for (const p of parts.values()) {
+    if (!grouped.has(p.id)) addUnit(p.id, [p.id], p.id, ABOVE.has(p.id) ? 'above' : BELOW.has(p.id) ? 'below' : 'side');
   }
 
   function resize() {
@@ -396,9 +563,11 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
     canvas.style.width = w + 'px';
     canvas.style.height = h + 'px';
     camera.aspect = w / h;
-    // Distance at which the ~11-unit-wide pad fits the frame in both dimensions (with room for the badges).
+    // Distance at which the ~11-unit-wide pad fills `fill` of the frame width (the rest holds the
+    // badge columns) and its depth fits vertically.
     const tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-    view.fit = 1.14 * Math.max(12.8 / (2 * tan * camera.aspect), 8.5 / (2 * tan) * 0.9);
+    const fill = w >= 1200 ? 0.74 : 0.63;
+    view.fit = Math.max(11 / fill / (2 * tan * camera.aspect), 8.2 / (2 * tan));
     camera.updateProjectionMatrix();
   }
   const ro = new ResizeObserver(resize);
@@ -448,7 +617,7 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
     down.moved = true;
     canvas.style.cursor = 'grabbing';
     view.tAz = THREE.MathUtils.clamp(view.tAz - dx * 0.006, -1.1, 1.1);
-    view.tEl = THREE.MathUtils.clamp(view.tEl + dy * 0.005, 0.4, 1.4);
+    view.tEl = THREE.MathUtils.clamp(view.tEl + dy * 0.005, 0.3, 1.35);
     down.x = ev.clientX; down.y = ev.clientY;
   });
   const endPointer = (ev) => {
@@ -471,52 +640,91 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
     Object.assign(view, { tAz: DEFAULT.az, tEl: DEFAULT.el, tZoom: DEFAULT.zoom });
   }
 
-  /* badges: HTML overlay projected from each part's 3D anchor, then nudged apart */
+  /* badges: callouts in two columns beside the pad, joined to their parts by leader lines */
   const tmp = new THREE.Vector3();
-  const project = (v) => {
-    tmp.copy(v);
+  const project = (x, y, z) => {
+    tmp.set(x, y, z);
     root.localToWorld(tmp);
     tmp.project(camera);
     return { x: ((tmp.x + 1) / 2) * width, y: ((1 - tmp.y) / 2) * height };
   };
-  // Candidate nudges tried in order; the first has zero cost when nothing collides.
-  const NUDGES = [[0, 0], [0, -26], [0, 26], [-44, 0], [44, 0], [-40, -26], [40, -26], [-40, 26], [40, 26], [0, -52], [0, 52]];
-  const overlap = (a, b, pad = 3) =>
-    Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0) + pad) > 0 &&
-    Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) + pad) > 0;
+  const GAP = 6;
+  const MIN_WIDTH = 720; // below this the columns would not fit; the panel carries the info
+
+  /** Spreads boxes (each {y, h}) so none overlap, staying inside [lo, hi]. */
+  function spread(items, lo, hi) {
+    items.sort((a, b) => a.y - b.y);
+    let prev = lo - GAP;
+    for (const it of items) { it.y = Math.max(it.y, prev + GAP + it.h / 2); prev = it.y + it.h / 2; }
+    let limit = hi;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      it.y = Math.min(it.y, limit - it.h / 2);
+      limit = it.y - it.h / 2 - GAP;
+    }
+  }
 
   function updateBadges() {
-    const centres = new Map();
-    for (const p of parts.values()) centres.set(p.id, project(p.group.position));
-    const placed = [];
-    // Selected/hovered badges claim their spot first so they never jump.
-    const order = [...parts.values()].sort((a, b) =>
-      (b.id === selectedId) - (a.id === selectedId) || (b.id === hoverId) - (a.id === hoverId));
-    for (const p of order) {
-      const el = badgeEls.get(p.id);
-      if (el.hidden) continue;
-      if (!el._w) { el._w = el.offsetWidth; el._h = el.offsetHeight; }
-      const base = project(p.anchor);
-      const hw = el._w / 2, hh = el._h / 2;
-      let best = null;
-      for (const [nx, ny] of NUDGES) {
-        const x = Math.min(width - hw - 2, Math.max(hw + 2, base.x + nx));
-        const y = Math.min(height - hh - 2, Math.max(hh + 2, base.y + ny));
-        const box = { x0: x - hw, x1: x + hw, y0: y - hh, y1: y + hh };
-        let cost = Math.hypot(nx, ny) * 0.05;
-        for (const o of placed) if (overlap(box, o)) cost += 100;
-        // Keep clear of other parts' centres (their bodies are ~18px around them).
-        for (const [id, c] of centres) {
-          if (id === p.id) continue;
-          if (c.x > box.x0 - 16 && c.x < box.x1 + 16 && c.y > box.y0 - 16 && c.y < box.y1 + 16) cost += 40;
+    const show = width >= MIN_WIDTH;
+    overlay.hidden = !show;
+    if (!show) return;
+    lines.setAttribute('width', width);
+    lines.setAttribute('height', height);
+    // Screen-space extents of the pad, so columns and rows sit clear of it.
+    const pts = [[-5.3, 0.3, 0.8], [-4.8, -0.5, 3.8], [-4.4, 1.4, -3.4], [0, 1.4, -3.5], [0, 0.2, 2.9]];
+    const xs = pts.flatMap(([x, y, z]) => [project(x, y, z).x, project(-x, y, z).x]);
+    const leftEdge = Math.min(...xs), rightEdge = Math.max(...xs);
+    const topY = Math.min(...pts.flatMap(([x, y, z]) => [project(x, y, z).y]));
+    const bottomY = project(0, 0.2, 2.9).y;
+
+    const live = [];
+    for (const u of units) {
+      const keys = u.partIds.map((id) => ({ id, keys: bound[id] || [] }));
+      u.el.hidden = !keys.some((k) => k.keys.length);
+      u.poly.style.display = u.dot.style.display = u.el.hidden ? 'none' : '';
+      if (u.el.hidden) continue;
+      if (!u.w) { u.w = u.el.offsetWidth; u.h = u.el.offsetHeight; }
+      const a = parts.get(u.dotPart).anchor;
+      u.pt = project(a.x, a.y, a.z);
+      u.active = u.partIds.includes(hoverId) || u.partIds.includes(selectedId);
+      live.push(u);
+    }
+    const place = (u, x, y, route) => {
+      u.el.style.transform = `translate(${x}px, ${y}px)`;
+      u.poly.setAttribute('points', route.map((q) => q.join(',')).join(' '));
+      u.dot.setAttribute('cx', u.pt.x); u.dot.setAttribute('cy', u.pt.y);
+      u.el.classList.toggle('is-active', u.active);
+      for (const n of [u.poly, u.dot]) n.classList.toggle('is-active', u.active);
+      if (u.group) {
+        for (const row of u.el.querySelectorAll('.gp-row')) {
+          row.classList.toggle('is-active', row.dataset.part === hoverId || row.dataset.part === selectedId);
         }
-        if (!best || cost < best.cost) best = { x, y, cost, box };
-        if (cost < 1) break;
       }
-      placed.push(best.box);
-      el.style.transform = `translate(${best.x}px, ${best.y}px) translate(-50%, -50%)`;
-      el.classList.toggle('is-hover', p.id === hoverId);
-      el.classList.toggle('is-selected', p.id === selectedId);
+    };
+
+    // Side columns: horizontal from the dot to just outside the pad, a short jog, then the badge.
+    for (const side of ['left', 'right']) {
+      const col = live.filter((u) => u.kind === 'side' && (parts.get(u.dotPart).anchor.x < 0) === (side === 'left'));
+      const items = col.map((u) => ({ u, y: u.pt.y, h: u.h }));
+      spread(items, 6, height - 6);
+      items.forEach(({ u, y }, i) => {
+        const edge = side === 'left' ? leftEdge - 28 : rightEdge + 28;
+        const x = side === 'left' ? Math.max(6, edge - u.w) : Math.min(width - 6 - u.w, edge);
+        const attach = side === 'left' ? x + u.w : x;
+        const elbow = side === 'left' ? leftEdge - 14 - (i % 3) * 5 : rightEdge + 14 + (i % 3) * 5;
+        place(u, x, y - u.h / 2, [[u.pt.x, u.pt.y], [elbow, u.pt.y], [elbow, y], [attach, y]]);
+      });
+    }
+    // Centre parts: badges in a row above (create / options) or below (home), straight leader lines.
+    for (const u of live.filter((q) => q.kind === 'above')) {
+      const x = Math.min(width - 6 - u.w, Math.max(6, u.pt.x - u.w / 2));
+      const y = Math.max(6, topY - 22 - u.h);
+      place(u, x, y, [[u.pt.x, u.pt.y], [u.pt.x, y + u.h]]);
+    }
+    for (const u of live.filter((q) => q.kind === 'below')) {
+      const x = Math.min(width - 6 - u.w, Math.max(6, u.pt.x - u.w / 2));
+      const y = Math.min(height - 6 - u.h, bottomY + 24);
+      place(u, x, y, [[u.pt.x, u.pt.y], [u.pt.x, y]]);
     }
   }
 
@@ -550,15 +758,25 @@ export function createGamepad(container, { onSelect = () => {}, onHover = () => 
   return {
     /** map: partId -> array of short key labels; empty/missing hides the badge. */
     setBadges(map) {
-      for (const [id, el] of badgeEls) {
-        const keys = map[id] || [];
-        el.hidden = keys.length === 0;
-        el._w = 0; // re-measure after the content changes
-        el.replaceChildren(...keys.slice(0, 5).map((k) => {
-          const kbd = document.createElement('kbd');
-          kbd.textContent = k;
-          return kbd;
-        }), ...(keys.length > 5 ? [Object.assign(document.createElement('span'), { textContent: `+${keys.length - 5}` })] : []));
+      bound = map;
+      const kbds = (keys) => [...keys.slice(0, 4).map((k) => Object.assign(document.createElement('kbd'), { textContent: k })),
+        ...(keys.length > 4 ? [Object.assign(document.createElement('span'), { textContent: `+${keys.length - 4}` })] : [])];
+      for (const u of units) {
+        u.w = 0; // re-measure after the content changes
+        if (u.group) {
+          u.el.classList.add('is-group');
+          u.el.replaceChildren(
+            Object.assign(document.createElement('span'), { className: 'gp-title', textContent: u.group.title }),
+            ...u.group.parts.filter(([id]) => (map[id] || []).length).map(([id, mark]) => {
+              const row = document.createElement('span');
+              row.className = 'gp-row';
+              row.dataset.part = id;
+              row.append(Object.assign(document.createElement('b'), { textContent: mark }), ...kbds(map[id]));
+              return row;
+            }));
+        } else {
+          u.el.replaceChildren(...kbds(map[u.partIds[0]] || []));
+        }
       }
     },
     select(id) { selectedId = parts.has(id) ? id : null; },
