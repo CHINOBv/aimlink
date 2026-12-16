@@ -60,6 +60,11 @@ aimlink --print-default-config > ~/.config/aimlink/config.toml
 2. Focus the stream and **release `F8`** to capture keyboard and mouse.
 3. Release `F8` again to get them back.
 
+Changes saved to the config file apply while `aimlink` runs, so you can tune
+the aim mid-game; an invalid file keeps the previous settings and shows the
+error. Device choices (`[devices]`, `[analog]`) and `notifications` apply
+after a restart.
+
 Set `RUST_LOG=debug` for more detail.
 
 ## Default layout (GTA-style)

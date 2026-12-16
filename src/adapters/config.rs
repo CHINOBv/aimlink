@@ -11,9 +11,11 @@ use thiserror::Error;
 
 use super::he68::{AnalogSettings, AnalogSettingsError};
 use crate::app::RuntimeSettings;
+use crate::app::Settings;
 use crate::domain::aim::{AimSettings, AimSettingsError};
 use crate::domain::binding::{Action, Bindings, BindingsError, LayerId};
 use crate::domain::input::InputCode;
+use crate::domain::mapper::Mapper;
 use crate::domain::pad::{Direction, PadButton, Stick, Trigger};
 use crate::domain::ramp::{RampSettings, RampSettingsError};
 
@@ -36,6 +38,20 @@ pub struct Profile {
     pub ramps: Vec<(LayerId, RampSettings)>,
     /// Pressure-sensitive keys of an HE68 keyboard.
     pub analog: AnalogSettings,
+}
+
+impl Profile {
+    /// What the runtime uses, and can swap while running.
+    pub fn settings(&self) -> Settings {
+        let mapper = self.ramps.iter().fold(
+            Mapper::new(self.bindings.clone(), self.aim),
+            |mapper, (layer, ramp)| mapper.with_ramps(*layer, *ramp),
+        );
+        Settings {
+            mapper,
+            runtime: self.runtime,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

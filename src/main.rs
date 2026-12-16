@@ -6,13 +6,13 @@ use anyhow::{Context, bail};
 use evdev::KeyCode;
 
 use aimlink::adapters::config::{self, DEFAULT_CONFIG, Profile};
+use aimlink::adapters::config_watch::{self, ConfigWatcher};
 use aimlink::adapters::desktop_notifier::DesktopNotifier;
 use aimlink::adapters::evdev_input::{self, EvdevInput};
 use aimlink::adapters::he68::{self, AnalogSettings, He68Analog};
 use aimlink::adapters::merged_input::MergedInput;
 use aimlink::adapters::uinput_pad::UinputPad;
-use aimlink::app::{Ports, Runtime};
-use aimlink::domain::mapper::Mapper;
+use aimlink::app::{Ports, Runtime, Settings};
 use aimlink::domain::pad::{PadState, StickVector};
 use aimlink::ports::{LogNotifier, Notifier, SystemClock, VirtualPad};
 
@@ -107,7 +107,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command>
 }
 
 fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let profile = load_profile(config_path)?;
+    let (profile, path) = load_profile(config_path)?;
     let pad = UinputPad::create()?;
     let devices = EvdevInput::open(&profile.device_filter)?;
     let analog = if profile.analog.enabled {
@@ -119,10 +119,6 @@ fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
         None
     };
     let input = MergedInput::new(devices, analog);
-    let mapper = profile.ramps.into_iter().fold(
-        Mapper::new(profile.bindings, profile.aim),
-        |mapper, (layer, ramp)| mapper.with_ramps(layer, ramp),
-    );
 
     log::info!("virtual gamepad ready; release the capture key to start");
     let notifier: Box<dyn Notifier> = if profile.notifications {
@@ -136,22 +132,30 @@ fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
         clock: SystemClock,
         notifier,
     };
-    Runtime::new(ports, mapper, profile.runtime).run()
+    let Settings { mapper, runtime } = profile.settings();
+    let mut runtime = Runtime::new(ports, mapper, runtime);
+    if let Some(path) = path {
+        log::info!("watching {} for changes", path.display());
+        runtime = runtime.with_reload(Box::new(ConfigWatcher::new(
+            path,
+            &profile,
+            config_watch::CHECK_INTERVAL,
+        )));
+    }
+    runtime.run()
 }
 
-fn load_profile(explicit: Option<PathBuf>) -> anyhow::Result<Profile> {
-    if let Some(path) = explicit {
-        log::info!("config: {}", path.display());
-        return Ok(config::load_file(&path)?);
-    }
-    match config::default_path() {
-        Some(path) if path.exists() => {
+/// The profile to run and the file it came from, if any.
+fn load_profile(explicit: Option<PathBuf>) -> anyhow::Result<(Profile, Option<PathBuf>)> {
+    let path = explicit.or_else(|| config::default_path().filter(|path| path.exists()));
+    match path {
+        Some(path) => {
             log::info!("config: {}", path.display());
-            Ok(config::load_file(&path)?)
+            Ok((config::load_file(&path)?, Some(path)))
         }
-        _ => {
+        None => {
             log::info!("config: built-in defaults (see `aimlink --print-default-config`)");
-            Ok(config::parse(DEFAULT_CONFIG)?)
+            Ok((config::parse(DEFAULT_CONFIG)?, None))
         }
     }
 }

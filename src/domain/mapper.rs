@@ -197,6 +197,12 @@ impl Mapper {
         self.aim.reset();
     }
 
+    /// Switches to the layer called `name`, or to the base layer when there
+    /// is no such layer.
+    pub fn select_layer(&mut self, name: Option<&str>) {
+        self.active_layer = name.and_then(|name| self.bindings.layer_id(name));
+    }
+
     pub fn active_layer_name(&self) -> Option<&str> {
         self.active_layer
             .map(|layer| self.bindings.layer_name(layer))

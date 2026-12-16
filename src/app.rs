@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::domain::input::{InputCode, InputEvent};
 use crate::domain::mapper::Mapper;
 use crate::domain::pad::PadState;
-use crate::ports::{Clock, InputSource, Notifier, VirtualPad};
+use crate::ports::{Clock, InputSource, Notifier, SettingsSource, VirtualPad};
 
 /// Runtime parameters that are not part of the mapping itself.
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +16,12 @@ pub struct RuntimeSettings {
     pub capture_toggle: InputCode,
     /// Interval between gamepad updates.
     pub tick: Duration,
+}
+
+/// Everything a config file decides that can change while running.
+pub struct Settings {
+    pub mapper: Mapper,
+    pub runtime: RuntimeSettings,
 }
 
 /// The outside world the runtime talks to.
@@ -37,6 +43,7 @@ pub struct Runtime<I, P, C, N> {
     last_published: Option<PadState>,
     last_tick: Instant,
     next_tick: Instant,
+    reload: Option<Box<dyn SettingsSource>>,
 }
 
 impl<I: InputSource, P: VirtualPad, C: Clock, N: Notifier> Runtime<I, P, C, N> {
@@ -59,7 +66,14 @@ impl<I: InputSource, P: VirtualPad, C: Clock, N: Notifier> Runtime<I, P, C, N> {
             last_published: None,
             last_tick: now,
             next_tick: now,
+            reload: None,
         }
+    }
+
+    /// Applies new settings from `source` as soon as they change.
+    pub fn with_reload(mut self, source: Box<dyn SettingsSource>) -> Self {
+        self.reload = Some(source);
+        self
     }
 
     pub fn run(&mut self) -> anyhow::Result<()> {
@@ -75,6 +89,7 @@ impl<I: InputSource, P: VirtualPad, C: Clock, N: Notifier> Runtime<I, P, C, N> {
         for event in self.input.poll(timeout)? {
             self.handle(event)?;
         }
+        self.reload_if_changed();
 
         let now = self.clock.now();
         if now >= self.next_tick {
@@ -116,6 +131,27 @@ impl<I: InputSource, P: VirtualPad, C: Clock, N: Notifier> Runtime<I, P, C, N> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn reload_if_changed(&mut self) {
+        let Some(source) = self.reload.as_mut() else {
+            return;
+        };
+        match source.changed() {
+            None => {}
+            Some(Ok(Settings {
+                mut mapper,
+                runtime,
+            })) => {
+                // Keys held right now are released; the layer the player is
+                // in (e.g. driving) is kept when the new config still has it.
+                mapper.select_layer(self.mapper.active_layer_name());
+                self.mapper = mapper;
+                self.settings = runtime;
+                self.notifier.notify("Config reloaded");
+            }
+            Some(Err(error)) => self.notifier.notify(&format!("Config error: {error:#}")),
+        }
     }
 
     fn toggle_capture(&mut self) -> anyhow::Result<()> {
@@ -346,6 +382,79 @@ mod tests {
                 "Layer: base",
                 "Capture OFF: keyboard and mouse back to the desktop",
             ]
+        );
+    }
+
+    /// Hands out one scripted answer per check.
+    struct FakeSettings(VecDeque<Option<anyhow::Result<Settings>>>);
+
+    impl SettingsSource for FakeSettings {
+        fn changed(&mut self) -> Option<anyhow::Result<Settings>> {
+            self.0.pop_front().flatten()
+        }
+    }
+
+    fn settings_with(space: PadButton, space_in_vehicle: PadButton) -> Settings {
+        let mut bindings = Bindings::default();
+        bindings.bind(KEY_SPACE, Action::Button(space));
+        let vehicle = bindings.add_layer("vehicle").unwrap();
+        bindings.bind(KEY_CAPS, Action::ToggleLayer(vehicle));
+        bindings.bind_in_layer(vehicle, KEY_SPACE, Action::Button(space_in_vehicle));
+        Settings {
+            mapper: Mapper::new(bindings, AimSettings::default()),
+            runtime: RuntimeSettings {
+                capture_toggle: TOGGLE,
+                tick: TICK,
+            },
+        }
+    }
+
+    #[test]
+    fn reloaded_settings_apply_without_restart_and_keep_the_layer() {
+        let mut h = harness(vec![
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+            vec![key(KEY_CAPS, true), key(KEY_CAPS, false)],
+            vec![],
+            vec![key(KEY_SPACE, true)],
+        ]);
+        let reload = settings_with(PadButton::Triangle, PadButton::Circle);
+        h.runtime = h.runtime.with_reload(Box::new(FakeSettings(VecDeque::from([
+            None,
+            None,
+            Some(Ok(reload)),
+        ]))));
+
+        run_steps(&mut h, 5);
+
+        let last = *h.published.borrow().last().unwrap();
+        assert!(last.buttons.contains(PadButton::Circle));
+        assert!(
+            h.notifications
+                .borrow()
+                .contains(&"Config reloaded".to_owned())
+        );
+    }
+
+    #[test]
+    fn invalid_config_keeps_the_previous_settings_and_reports_why() {
+        let mut h = harness(vec![
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+            vec![key(KEY_SPACE, true)],
+            vec![],
+        ]);
+        h.runtime = h
+            .runtime
+            .with_reload(Box::new(FakeSettings(VecDeque::from([Some(Err(
+                anyhow::anyhow!("aim.sensitivity must be positive"),
+            ))]))));
+
+        run_steps(&mut h, 3);
+
+        assert!(cross_pressed(h.published.borrow().last().unwrap()));
+        assert!(
+            h.notifications
+                .borrow()
+                .contains(&"Config error: aim.sensitivity must be positive".to_owned())
         );
     }
 }
