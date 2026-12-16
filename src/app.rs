@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::domain::input::{InputCode, InputEvent};
 use crate::domain::mapper::Mapper;
 use crate::domain::pad::PadState;
-use crate::ports::{Clock, InputSource, VirtualPad};
+use crate::ports::{Clock, InputSource, Notifier, VirtualPad};
 
 /// Runtime parameters that are not part of the mapping itself.
 #[derive(Debug, Clone, Copy)]
@@ -18,10 +18,19 @@ pub struct RuntimeSettings {
     pub tick: Duration,
 }
 
-pub struct Runtime<I, P, C> {
+/// The outside world the runtime talks to.
+pub struct Ports<I, P, C, N> {
+    pub input: I,
+    pub pad: P,
+    pub clock: C,
+    pub notifier: N,
+}
+
+pub struct Runtime<I, P, C, N> {
     input: I,
     pad: P,
     clock: C,
+    notifier: N,
     mapper: Mapper,
     settings: RuntimeSettings,
     captured: bool,
@@ -30,13 +39,20 @@ pub struct Runtime<I, P, C> {
     next_tick: Instant,
 }
 
-impl<I: InputSource, P: VirtualPad, C: Clock> Runtime<I, P, C> {
-    pub fn new(input: I, pad: P, clock: C, mapper: Mapper, settings: RuntimeSettings) -> Self {
+impl<I: InputSource, P: VirtualPad, C: Clock, N: Notifier> Runtime<I, P, C, N> {
+    pub fn new(ports: Ports<I, P, C, N>, mapper: Mapper, settings: RuntimeSettings) -> Self {
+        let Ports {
+            input,
+            pad,
+            clock,
+            notifier,
+        } = ports;
         let now = clock.now();
         Self {
             input,
             pad,
             clock,
+            notifier,
             mapper,
             settings,
             captured: false,
@@ -88,7 +104,15 @@ impl<I: InputSource, P: VirtualPad, C: Clock> Runtime<I, P, C> {
                     self.toggle_capture()?;
                 }
             }
-            _ if self.captured => self.mapper.handle(event),
+            _ if self.captured => {
+                let layer_before = self.mapper.active_layer_name().map(str::to_owned);
+                self.mapper.handle(event);
+                let layer_after = self.mapper.active_layer_name();
+                if layer_after != layer_before.as_deref() {
+                    let message = format!("Layer: {}", layer_after.unwrap_or("base"));
+                    self.notifier.notify(&message);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -100,9 +124,11 @@ impl<I: InputSource, P: VirtualPad, C: Clock> Runtime<I, P, C> {
         self.captured = captured;
         self.mapper.reset();
         if captured {
-            log::info!("capture ON: keyboard and mouse drive the virtual gamepad");
+            self.notifier
+                .notify("Capture ON: keyboard and mouse drive the gamepad");
         } else {
-            log::info!("capture OFF: keyboard and mouse returned to the desktop");
+            self.notifier
+                .notify("Capture OFF: keyboard and mouse back to the desktop");
             self.publish_if_changed(PadState::NEUTRAL)?;
         }
         Ok(())
@@ -130,6 +156,7 @@ mod tests {
 
     const TOGGLE: InputCode = InputCode(66);
     const KEY_SPACE: InputCode = InputCode(57);
+    const KEY_CAPS: InputCode = InputCode(58);
     const TICK: Duration = Duration::from_millis(4);
 
     #[derive(Clone)]
@@ -164,6 +191,15 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
+    struct FakeNotifier(Rc<RefCell<Vec<String>>>);
+
+    impl Notifier for FakeNotifier {
+        fn notify(&mut self, message: &str) {
+            self.0.borrow_mut().push(message.to_owned());
+        }
+    }
+
+    #[derive(Clone, Default)]
     struct FakePad(Rc<RefCell<Vec<PadState>>>);
 
     impl VirtualPad for FakePad {
@@ -174,8 +210,9 @@ mod tests {
     }
 
     struct Harness {
-        runtime: Runtime<FakeInput, FakePad, FakeClock>,
+        runtime: Runtime<FakeInput, FakePad, FakeClock, FakeNotifier>,
         published: Rc<RefCell<Vec<PadState>>>,
+        notifications: Rc<RefCell<Vec<String>>>,
         captured: Rc<RefCell<Vec<bool>>>,
     }
 
@@ -189,16 +226,30 @@ mod tests {
         };
         let pad = FakePad::default();
         let published = Rc::clone(&pad.0);
+        let notifier = FakeNotifier::default();
+        let notifications = Rc::clone(&notifier.0);
         let mut bindings = Bindings::default();
         bindings.bind(KEY_SPACE, Action::Button(PadButton::Cross));
+        let vehicle = bindings.add_layer("vehicle").unwrap();
+        bindings.bind(KEY_CAPS, Action::ToggleLayer(vehicle));
         let mapper = Mapper::new(bindings, AimSettings::default());
         let settings = RuntimeSettings {
             capture_toggle: TOGGLE,
             tick: TICK,
         };
         Harness {
-            runtime: Runtime::new(input, pad, clock, mapper, settings),
+            runtime: Runtime::new(
+                Ports {
+                    input,
+                    pad,
+                    clock,
+                    notifier,
+                },
+                mapper,
+                settings,
+            ),
             published,
+            notifications,
             captured,
         }
     }
@@ -273,5 +324,28 @@ mod tests {
         run_steps(&mut h, 10);
 
         assert_eq!(h.published.borrow().len(), 1);
+    }
+
+    #[test]
+    fn capture_and_layer_changes_are_announced() {
+        let mut h = harness(vec![
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+            vec![key(KEY_CAPS, true), key(KEY_CAPS, false)],
+            vec![key(KEY_SPACE, true), key(KEY_SPACE, false)],
+            vec![key(KEY_CAPS, true), key(KEY_CAPS, false)],
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+        ]);
+
+        run_steps(&mut h, 5);
+
+        assert_eq!(
+            *h.notifications.borrow(),
+            vec![
+                "Capture ON: keyboard and mouse drive the gamepad",
+                "Layer: vehicle",
+                "Layer: base",
+                "Capture OFF: keyboard and mouse back to the desktop",
+            ]
+        );
     }
 }

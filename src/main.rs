@@ -6,12 +6,13 @@ use anyhow::{Context, bail};
 use evdev::KeyCode;
 
 use aimlink::adapters::config::{self, DEFAULT_CONFIG, Profile};
+use aimlink::adapters::desktop_notifier::DesktopNotifier;
 use aimlink::adapters::evdev_input::{self, EvdevInput};
 use aimlink::adapters::uinput_pad::UinputPad;
-use aimlink::app::Runtime;
+use aimlink::app::{Ports, Runtime};
 use aimlink::domain::mapper::Mapper;
 use aimlink::domain::pad::{PadState, StickVector};
-use aimlink::ports::{SystemClock, VirtualPad};
+use aimlink::ports::{LogNotifier, Notifier, SystemClock, VirtualPad};
 
 /// Highest key code defined by the Linux input subsystem (`KEY_MAX`).
 const LINUX_KEY_MAX: u16 = 0x2ff;
@@ -105,7 +106,18 @@ fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let mapper = Mapper::new(profile.bindings, profile.aim);
 
     log::info!("virtual gamepad ready; release the capture key to start");
-    Runtime::new(input, pad, SystemClock, mapper, profile.runtime).run()
+    let notifier: Box<dyn Notifier> = if profile.notifications {
+        Box::new(DesktopNotifier)
+    } else {
+        Box::new(LogNotifier)
+    };
+    let ports = Ports {
+        input,
+        pad,
+        clock: SystemClock,
+        notifier,
+    };
+    Runtime::new(ports, mapper, profile.runtime).run()
 }
 
 fn load_profile(explicit: Option<PathBuf>) -> anyhow::Result<Profile> {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::aim::{AimSettings, MouseAim};
-use super::binding::{Action, Bindings, LayerId};
+use super::binding::{Action, Actions, Bindings, LayerId};
 use super::input::{InputCode, InputEvent};
 use super::pad::{Direction, PadState, Stick, StickVector, Trigger};
 
@@ -71,7 +71,7 @@ pub struct Mapper {
     active_layer: Option<LayerId>,
     /// Actions resolved when each input was pressed. Remembering them keeps a
     /// release correct even if the layer changed while the input was held.
-    held: HashMap<InputCode, Action>,
+    held: HashMap<InputCode, Actions>,
     pending_motion: (i32, i32),
 }
 
@@ -112,7 +112,7 @@ impl Mapper {
         let mut left = StickInput::default();
         let mut right = StickInput::default();
 
-        for action in self.held.values() {
+        for action in self.held.values().flatten() {
             match *action {
                 Action::Button(button) => state.buttons.insert(button),
                 Action::Trigger(Trigger::L2) => state.l2 = 1.0,
@@ -154,16 +154,19 @@ impl Mapper {
         if self.held.contains_key(&code) {
             return;
         }
-        match self.bindings.resolve(code, self.active_layer) {
-            Some(Action::ToggleLayer(layer)) => {
+        // Resolve every action with the layer active at press time, then
+        // apply layer switches, so e.g. "enter vehicle + switch to the
+        // vehicle layer" sends the same button in both directions.
+        let Some(actions) = self.bindings.resolve(code, self.active_layer) else {
+            return;
+        };
+        let actions = actions.to_vec();
+        for action in &actions {
+            if let Action::ToggleLayer(layer) = *action {
                 self.active_layer = (self.active_layer != Some(layer)).then_some(layer);
-                log::info!("layer: {}", self.active_layer_name().unwrap_or("base"));
             }
-            Some(action) => {
-                self.held.insert(code, action);
-            }
-            None => {}
         }
+        self.held.insert(code, actions);
     }
 }
 
@@ -191,6 +194,7 @@ mod tests {
     const KEY_ALT: InputCode = InputCode(56);
     const KEY_CAPS: InputCode = InputCode(58);
     const KEY_SPACE: InputCode = InputCode(57);
+    const KEY_F: InputCode = InputCode(33);
 
     fn press(code: InputCode) -> InputEvent {
         InputEvent::Key {
@@ -299,6 +303,32 @@ mod tests {
         mapper.handle(release(KEY_W));
 
         assert_eq!(mapper.tick(TICK), PadState::NEUTRAL);
+    }
+
+    #[test]
+    fn combined_binding_presses_button_and_switches_layer_both_ways() {
+        let mut bindings = on_foot_and_vehicle();
+        let vehicle = bindings.layer_id("vehicle").unwrap();
+        bindings.bind_all(
+            KEY_F,
+            vec![
+                Action::Button(PadButton::Triangle),
+                Action::ToggleLayer(vehicle),
+            ],
+        );
+        let mut mapper = Mapper::new(bindings, AimSettings::default());
+
+        mapper.handle(press(KEY_F));
+        let entering = mapper.tick(TICK);
+        mapper.handle(release(KEY_F));
+        let layer_in_vehicle = mapper.active_layer_name().map(str::to_owned);
+        mapper.handle(press(KEY_F));
+        let leaving = mapper.tick(TICK);
+
+        assert!(entering.buttons.contains(PadButton::Triangle));
+        assert_eq!(layer_in_vehicle.as_deref(), Some("vehicle"));
+        assert!(leaving.buttons.contains(PadButton::Triangle));
+        assert_eq!(mapper.active_layer_name(), None);
     }
 
     #[test]

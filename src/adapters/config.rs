@@ -28,6 +28,8 @@ pub struct Profile {
     pub aim: AimSettings,
     pub bindings: Bindings,
     pub device_filter: Vec<String>,
+    /// Show desktop notifications when capture or the layer changes.
+    pub notifications: bool,
 }
 
 #[derive(Debug, Error)]
@@ -41,6 +43,8 @@ pub enum ConfigError {
     Syntax(#[from] toml::de::Error),
     #[error("unknown input `{0}` (run `aimlink --list-keys` for valid names)")]
     UnknownInput(String),
+    #[error("`{0}`: the action list is empty")]
+    EmptyActions(String),
     #[error("`{input}`: unknown action `{action}`")]
     UnknownAction { input: String, action: String },
     #[error("`{input}`: scale must be in (0, 1] (got `{value}`)")]
@@ -66,10 +70,33 @@ struct RawConfig {
     aim: RawAim,
     #[serde(default)]
     devices: RawDevices,
+    #[serde(default = "default_notifications")]
+    notifications: bool,
     #[serde(default)]
-    bindings: BTreeMap<String, String>,
+    bindings: BTreeMap<String, RawActions>,
     #[serde(default)]
-    layers: BTreeMap<String, BTreeMap<String, String>>,
+    layers: BTreeMap<String, BTreeMap<String, RawActions>>,
+}
+
+/// A binding value: one action, or a list triggered together in order.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawActions {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl RawActions {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(action) => std::slice::from_ref(action),
+            Self::Many(actions) => actions,
+        }
+    }
+}
+
+fn default_notifications() -> bool {
+    true
 }
 
 fn default_toggle() -> String {
@@ -165,12 +192,13 @@ pub fn parse(text: &str) -> Result<Profile, ConfigError> {
         aim,
         bindings,
         device_filter: raw.devices.include,
+        notifications: raw.notifications,
     })
 }
 
 fn build_bindings(
-    base: &BTreeMap<String, String>,
-    layers: &BTreeMap<String, BTreeMap<String, String>>,
+    base: &BTreeMap<String, RawActions>,
+    layers: &BTreeMap<String, BTreeMap<String, RawActions>>,
 ) -> Result<Bindings, ConfigError> {
     let mut bindings = Bindings::default();
     // Declare every layer first so any binding can toggle any layer.
@@ -179,17 +207,32 @@ fn build_bindings(
         .map(|name| Ok((name.as_str(), bindings.add_layer(name)?)))
         .collect::<Result<Vec<(&str, LayerId)>, ConfigError>>()?;
 
-    for (input, action) in base {
-        let action = parse_action(input, action, &bindings)?;
-        bindings.bind(parse_input(input)?, action);
+    for (input, raw) in base {
+        let actions = parse_actions(input, raw, &bindings)?;
+        bindings.bind_all(parse_input(input)?, actions);
     }
     for (name, layer) in layer_ids {
-        for (input, action) in &layers[name] {
-            let action = parse_action(input, action, &bindings)?;
-            bindings.bind_in_layer(layer, parse_input(input)?, action);
+        for (input, raw) in &layers[name] {
+            let actions = parse_actions(input, raw, &bindings)?;
+            bindings.bind_all_in_layer(layer, parse_input(input)?, actions);
         }
     }
     Ok(bindings)
+}
+
+fn parse_actions(
+    input: &str,
+    raw: &RawActions,
+    bindings: &Bindings,
+) -> Result<Vec<Action>, ConfigError> {
+    let texts = raw.as_slice();
+    if texts.is_empty() {
+        return Err(ConfigError::EmptyActions(input.to_owned()));
+    }
+    texts
+        .iter()
+        .map(|text| parse_action(input, text, bindings))
+        .collect()
 }
 
 fn parse_input(name: &str) -> Result<InputCode, ConfigError> {
@@ -286,21 +329,72 @@ mod tests {
         parse_input(name).unwrap()
     }
 
+    /// The action of an input bound to exactly one action.
+    fn single(profile: &Profile, name: &str, layer: Option<LayerId>) -> Option<Action> {
+        match profile.bindings.resolve(code(name), layer)? {
+            [action] => Some(*action),
+            other => panic!("{name} has {} actions", other.len()),
+        }
+    }
+
     #[test]
     fn shipped_default_config_is_valid() {
         let profile = parse(DEFAULT_CONFIG).unwrap();
 
         assert_eq!(profile.runtime.capture_toggle, code("KEY_F8"));
         assert_eq!(profile.runtime.tick, Duration::from_millis(4));
+        assert!(profile.notifications);
         assert_eq!(
-            profile.bindings.resolve(code("BTN_LEFT"), None),
+            single(&profile, "BTN_LEFT", None),
             Some(Action::Trigger(Trigger::R2))
         );
         let vehicle = profile.bindings.layer_id("vehicle").unwrap();
         assert_eq!(
-            profile.bindings.resolve(code("KEY_W"), Some(vehicle)),
+            single(&profile, "KEY_W", Some(vehicle)),
             Some(Action::Trigger(Trigger::R2))
         );
+        assert_eq!(
+            profile.bindings.resolve(code("KEY_F"), None),
+            Some(
+                &[
+                    Action::Button(PadButton::Triangle),
+                    Action::ToggleLayer(vehicle)
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn action_lists_parse_in_order() {
+        let profile = parse(
+            r#"
+            notifications = false
+            [bindings]
+            KEY_F = ["triangle", "toggle_layer:car"]
+            [layers.car]
+            KEY_W = "r2"
+            "#,
+        )
+        .unwrap();
+        let car = profile.bindings.layer_id("car").unwrap();
+
+        assert!(!profile.notifications);
+        assert_eq!(
+            profile.bindings.resolve(code("KEY_F"), None),
+            Some(
+                &[
+                    Action::Button(PadButton::Triangle),
+                    Action::ToggleLayer(car)
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn empty_action_lists_are_rejected() {
+        let error = parse("[bindings]\nKEY_F = []").unwrap_err();
+
+        assert!(matches!(error, ConfigError::EmptyActions(name) if name == "KEY_F"));
     }
 
     #[test]
@@ -326,7 +420,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let resolve = |name| profile.bindings.resolve(code(name), None);
+        let resolve = |name| single(&profile, name, None);
 
         assert_eq!(resolve("KEY_A"), Some(Action::Button(PadButton::Triangle)));
         assert_eq!(resolve("KEY_B"), Some(Action::Trigger(Trigger::L2)));

@@ -14,6 +14,11 @@
 #   sticks    left_stick_up/down/left/right, right_stick_up/down/left/right
 #   modifier  left_stick_scale:<0..1>, right_stick_scale:<0..1>  (e.g. walk)
 #   layers    toggle_layer:<name>  (press to enter, press again to leave)
+#
+# A key can trigger several actions at once with a list, e.g.
+#   KEY_F = ["triangle", "toggle_layer:vehicle"]
+# Every action is resolved with the layer active when the key is pressed,
+# then layer switches apply.
 
 # Releasing this key switches capture on and off. While capture is on the
 # keyboard and mouse only drive the gamepad; press it again to get them back.
@@ -21,6 +26,10 @@ capture_toggle = "KEY_F8"
 
 # Gamepad update interval in milliseconds (1-50).
 tick_ms = 4
+
+# Desktop notification when capture or the layer changes, so you always know
+# whether you are in on-foot or vehicle mode.
+notifications = true
 
 [aim]
 # Stick deflection for a mouse speed of 1 count per millisecond.
@@ -53,7 +62,10 @@ BTN_MIDDLE = "r3"
 BTN_SIDE = "l1"
 KEY_LEFTSHIFT = "cross"
 KEY_SPACE = "square"
-KEY_F = "triangle"
+# Enter/exit a vehicle and switch to the matching layout in one press.
+# aimlink cannot see the game: if you leave a vehicle without F (falling off
+# a bike, crashing, dying), press Caps Lock to get back to on-foot mode.
+KEY_F = ["triangle", "toggle_layer:vehicle"]
 KEY_R = "circle"
 KEY_Q = "r1"
 KEY_TAB = "l1"
@@ -72,10 +84,11 @@ KEY_BACKSPACE = "create"
 KEY_HOME = "ps"
 KEY_CAPSLOCK = "toggle_layer:vehicle"
 
-# Driving: throttle and brake move to the triggers.
+# Driving: throttle and brake move to the triggers. Keys not listed here keep
+# their on-foot action (A/D still steer with the left stick, F exits).
 [layers.vehicle]
 KEY_W = "r2"
 KEY_S = "l2"
 KEY_SPACE = "r1"
-KEY_LEFTSHIFT = "cross"
-KEY_H = "l3"
+KEY_E = "l3"
+KEY_H = "dpad_right"

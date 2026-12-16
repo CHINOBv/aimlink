@@ -69,15 +69,23 @@ Set `RUST_LOG=debug` for more detail.
 | Left Alt (hold) | walk (45 % stick) | | Left click | R2 (shoot) |
 | Left Shift | Cross (sprint) | | Right click | L2 (aim) |
 | Space | Square (jump) | | Middle click / C | R3 |
-| F | Triangle (enter vehicle) | | Mouse side / Tab | L1 (weapon wheel) |
+| F | Triangle + vehicle layout | | Mouse side / Tab | L1 (weapon wheel) |
 | R | Circle (reload) | | Q | R1 (cover) |
 | Left Ctrl | L3 (crouch) | | T / G / X / E | D-pad up / left / down / right |
 | Esc | Options | | Backspace | Create |
-| Home | PS | | Caps Lock | toggle **vehicle** layer |
+| Home | PS | | Caps Lock | fix layout (toggle **vehicle**) |
 
-The **vehicle** layer moves throttle and brake to the triggers (W = R2,
-S = L2), Space to R1 (handbrake) and H to L3 (horn). Press Caps Lock again to
-return to the on-foot layout.
+**Driving.** F enters or exits a vehicle *and* switches the layout, so W/S
+become throttle/brake (R2/L2), Space the handbrake (R1), E the horn (L3) and
+H the lights (D-pad right). A desktop notification shows the active layout.
+
+aimlink cannot see the game, so it only knows you left a vehicle when you
+press F. After leaving one any other way (falling off a bike, crashing,
+dying) the notification still says `vehicle`: press **Caps Lock** to return
+to the on-foot layout. Set `notifications = false` to disable the popups.
+
+Any key can trigger several actions with a list, e.g.
+`KEY_F = ["triangle", "toggle_layer:vehicle"]`.
 
 ## Tuning the aim
 

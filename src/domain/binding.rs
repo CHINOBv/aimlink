@@ -23,11 +23,14 @@ pub enum Action {
     ToggleLayer(LayerId),
 }
 
+/// Actions triggered together by one input, in the order they were declared.
+pub type Actions = Vec<Action>;
+
 /// A named set of bindings that overrides the base set while active.
 #[derive(Debug, Clone, PartialEq)]
 struct Layer {
     name: String,
-    actions: HashMap<InputCode, Action>,
+    actions: HashMap<InputCode, Actions>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -41,13 +44,17 @@ pub enum BindingsError {
 /// Base bindings plus optional overriding layers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Bindings {
-    base: HashMap<InputCode, Action>,
+    base: HashMap<InputCode, Actions>,
     layers: Vec<Layer>,
 }
 
 impl Bindings {
     pub fn bind(&mut self, code: InputCode, action: Action) {
-        self.base.insert(code, action);
+        self.bind_all(code, vec![action]);
+    }
+
+    pub fn bind_all(&mut self, code: InputCode, actions: Actions) {
+        self.base.insert(code, actions);
     }
 
     /// Declares an empty layer and returns its id.
@@ -63,7 +70,11 @@ impl Bindings {
     }
 
     pub fn bind_in_layer(&mut self, layer: LayerId, code: InputCode, action: Action) {
-        self.layers[layer.0].actions.insert(code, action);
+        self.bind_all_in_layer(layer, code, vec![action]);
+    }
+
+    pub fn bind_all_in_layer(&mut self, layer: LayerId, code: InputCode, actions: Actions) {
+        self.layers[layer.0].actions.insert(code, actions);
     }
 
     pub fn layer_id(&self, name: &str) -> Option<LayerId> {
@@ -92,11 +103,11 @@ impl Bindings {
     }
 
     /// Resolves an input, preferring the active layer over the base set.
-    pub fn resolve(&self, code: InputCode, active: Option<LayerId>) -> Option<Action> {
+    pub fn resolve(&self, code: InputCode, active: Option<LayerId>) -> Option<&[Action]> {
         active
             .and_then(|layer| self.layers[layer.0].actions.get(&code))
             .or_else(|| self.base.get(&code))
-            .copied()
+            .map(Vec::as_slice)
     }
 }
 
@@ -117,16 +128,29 @@ mod tests {
 
         assert_eq!(
             bindings.resolve(KEY_W, None),
-            Some(Action::StickPush(Stick::Left, Direction::Up))
+            Some(&[Action::StickPush(Stick::Left, Direction::Up)][..])
         );
         assert_eq!(
             bindings.resolve(KEY_W, Some(vehicle)),
-            Some(Action::Trigger(Trigger::R2))
+            Some(&[Action::Trigger(Trigger::R2)][..])
         );
         assert_eq!(
             bindings.resolve(KEY_E, Some(vehicle)),
-            Some(Action::Button(PadButton::Triangle))
+            Some(&[Action::Button(PadButton::Triangle)][..])
         );
+    }
+
+    #[test]
+    fn one_input_can_trigger_several_actions_in_order() {
+        let mut bindings = Bindings::default();
+        let vehicle = bindings.add_layer("vehicle").unwrap();
+        let both = vec![
+            Action::Button(PadButton::Triangle),
+            Action::ToggleLayer(vehicle),
+        ];
+        bindings.bind_all(KEY_E, both.clone());
+
+        assert_eq!(bindings.resolve(KEY_E, None), Some(both.as_slice()));
     }
 
     #[test]

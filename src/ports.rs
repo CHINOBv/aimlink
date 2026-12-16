@@ -20,6 +20,27 @@ pub trait VirtualPad {
     fn publish(&mut self, state: &PadState) -> anyhow::Result<()>;
 }
 
+/// Short user-facing status messages (capture on/off, active layer).
+pub trait Notifier {
+    fn notify(&mut self, message: &str);
+}
+
+/// Notifier that only logs, used when notifications are disabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LogNotifier;
+
+impl Notifier for LogNotifier {
+    fn notify(&mut self, message: &str) {
+        log::info!("{message}");
+    }
+}
+
+impl<T: Notifier + ?Sized> Notifier for Box<T> {
+    fn notify(&mut self, message: &str) {
+        (**self).notify(message);
+    }
+}
+
 /// Monotonic time source, injectable for tests.
 pub trait Clock {
     fn now(&self) -> Instant;
