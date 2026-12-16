@@ -91,6 +91,18 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         section: "Aim",
+        path: &["aim", "velocity_window_ms"],
+        label: "Velocity window (ms)",
+        help: "Span used to measure mouse speed. Raise it if the aim stutters (slow-reporting mouse); lower = more direct.",
+        when_missing: None,
+        kind: Kind::Int {
+            step: 1,
+            min: 0,
+            max: 50,
+        },
+    },
+    Field {
+        section: "Aim",
         path: &["aim", "invert_y"],
         label: "Invert Y",
         help: "Moving the mouse up looks down.",

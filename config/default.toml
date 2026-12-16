@@ -44,6 +44,9 @@ smoothing = 0.5
 # Vertical sensitivity relative to horizontal.
 vertical_ratio = 1.0
 invert_y = false
+# Mouse speed is measured over this many milliseconds. Mice report every
+# 1-8 ms, so a shorter span makes the aim stutter; 0 measures each update alone.
+velocity_window_ms = 8
 
 [devices]
 # Only use input devices whose name contains one of these strings.

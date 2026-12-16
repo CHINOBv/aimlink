@@ -5,6 +5,7 @@
 //! divided by the elapsed time, smoothed, shaped by a response curve, and
 //! pushed past the game's inner dead zone.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -33,7 +34,14 @@ pub struct AimSettings {
     /// Multiplier applied to vertical motion only.
     pub vertical_ratio: f32,
     pub invert_y: bool,
+    /// Span over which mouse velocity is measured. Mice report every 1-8 ms,
+    /// so measuring over a single short tick sees empty ticks as "stopped"
+    /// and makes the stick stutter. Zero measures each tick on its own.
+    pub velocity_window: Duration,
 }
+
+/// Longest accepted velocity window; longer ones would make aim feel laggy.
+pub const MAX_VELOCITY_WINDOW: Duration = Duration::from_millis(50);
 
 impl Default for AimSettings {
     fn default() -> Self {
@@ -44,6 +52,7 @@ impl Default for AimSettings {
             smoothing: 0.5,
             vertical_ratio: 1.0,
             invert_y: false,
+            velocity_window: Duration::from_millis(8),
         }
     }
 }
@@ -60,6 +69,8 @@ pub enum AimSettingsError {
     Smoothing(f32),
     #[error("aim.vertical_ratio must be greater than 0 (got {0})")]
     VerticalRatio(f32),
+    #[error("aim.velocity_window_ms must be at most {max} (got {0})", max = MAX_VELOCITY_WINDOW.as_millis())]
+    VelocityWindow(u128),
 }
 
 impl AimSettings {
@@ -82,6 +93,11 @@ impl AimSettings {
         if !positive(self.vertical_ratio) {
             return Err(AimSettingsError::VerticalRatio(self.vertical_ratio));
         }
+        if self.velocity_window > MAX_VELOCITY_WINDOW {
+            return Err(AimSettingsError::VelocityWindow(
+                self.velocity_window.as_millis(),
+            ));
+        }
         Ok(())
     }
 }
@@ -92,6 +108,8 @@ pub struct MouseAim {
     settings: AimSettings,
     /// Smoothed velocity in counts per millisecond.
     velocity: (f32, f32),
+    /// Motion `(dx, dy, milliseconds)` of the ticks inside the window.
+    recent: VecDeque<(i32, i32, f32)>,
 }
 
 impl MouseAim {
@@ -99,6 +117,7 @@ impl MouseAim {
         Self {
             settings,
             velocity: (0.0, 0.0),
+            recent: VecDeque::new(),
         }
     }
 
@@ -109,6 +128,7 @@ impl MouseAim {
             return self.deflection();
         }
 
+        let (dx, dy, millis) = self.windowed(dx, dy, millis);
         let y_sign = if self.settings.invert_y { -1.0 } else { 1.0 };
         let raw = (
             dx as f32 / millis,
@@ -129,6 +149,31 @@ impl MouseAim {
     /// Drops any motion history, e.g. when capture is switched off.
     pub fn reset(&mut self) {
         self.velocity = (0.0, 0.0);
+        self.recent.clear();
+    }
+
+    /// Motion and duration of the ticks within the velocity window, the
+    /// current one included.
+    fn windowed(&mut self, dx: i32, dy: i32, millis: f32) -> (i64, i64, f32) {
+        self.recent.push_back((dx, dy, millis));
+        let window = self.settings.velocity_window.as_secs_f32() * 1000.0;
+        let mut total: f32 = self.recent.iter().map(|(_, _, ms)| ms).sum();
+        while self.recent.len() > 1 {
+            let oldest = self.recent[0].2;
+            // Tolerance for float sums of tick durations.
+            if total - oldest < window - 1e-3 {
+                break;
+            }
+            total -= oldest;
+            self.recent.pop_front();
+        }
+        let (sum_x, sum_y) = self
+            .recent
+            .iter()
+            .fold((0i64, 0i64), |(x, y), (dx, dy, _)| {
+                (x + i64::from(*dx), y + i64::from(*dy))
+            });
+        (sum_x, sum_y, total)
     }
 
     fn deflection(&self) -> StickVector {
@@ -165,6 +210,7 @@ mod tests {
             smoothing: 0.0,
             vertical_ratio: 1.0,
             invert_y: false,
+            velocity_window: Duration::ZERO,
         }
     }
 
@@ -302,5 +348,43 @@ mod tests {
             Err(AimSettingsError::InnerDeadzone(1.0))
         );
         assert_eq!(AimSettings::default().validate(), Ok(()));
+    }
+
+    const TICK_2MS: Duration = Duration::from_millis(2);
+
+    fn windowed() -> AimSettings {
+        AimSettings {
+            velocity_window: Duration::from_millis(8),
+            ..linear_settings()
+        }
+    }
+
+    #[test]
+    fn sparse_mouse_reports_give_a_steady_deflection() {
+        let mut aim = MouseAim::new(windowed());
+
+        // A mouse reporting every 8 ms while the gamepad updates every 2 ms:
+        // one tick carries the motion, the next three carry nothing.
+        let deflections: Vec<f32> = (0..40)
+            .map(|tick| aim.update(if tick % 4 == 0 { 8 } else { 0 }, 0, TICK_2MS).x)
+            .collect();
+
+        for x in &deflections[8..] {
+            assert_close(*x, 0.1);
+        }
+    }
+
+    #[test]
+    fn the_stick_centres_once_the_window_passes_without_motion() {
+        let mut aim = MouseAim::new(windowed());
+        for _ in 0..8 {
+            aim.update(8, 0, TICK_2MS);
+        }
+
+        let still_moving: Vec<StickVector> = (0..3).map(|_| aim.update(0, 0, TICK_2MS)).collect();
+        let stopped = aim.update(0, 0, TICK_2MS);
+
+        assert!(still_moving.iter().all(|stick| stick.x > 0.0));
+        assert_eq!(stopped, StickVector::NEUTRAL);
     }
 }

@@ -170,6 +170,7 @@ struct RawAim {
     smoothing: f32,
     vertical_ratio: f32,
     invert_y: bool,
+    velocity_window_ms: u64,
 }
 
 impl Default for RawAim {
@@ -182,6 +183,7 @@ impl Default for RawAim {
             smoothing: defaults.smoothing,
             vertical_ratio: defaults.vertical_ratio,
             invert_y: defaults.invert_y,
+            velocity_window_ms: u64::try_from(defaults.velocity_window.as_millis()).unwrap_or(0),
         }
     }
 }
@@ -195,6 +197,7 @@ impl From<RawAim> for AimSettings {
             smoothing: raw.smoothing,
             vertical_ratio: raw.vertical_ratio,
             invert_y: raw.invert_y,
+            velocity_window: Duration::from_millis(raw.velocity_window_ms),
         }
     }
 }

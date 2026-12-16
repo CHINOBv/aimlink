@@ -491,6 +491,7 @@ mod tests {
             Bindings::default(),
             AimSettings {
                 smoothing: 0.0,
+                velocity_window: Duration::ZERO,
                 ..AimSettings::default()
             },
         );
