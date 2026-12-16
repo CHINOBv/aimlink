@@ -1,0 +1,81 @@
+# aimlink configuration.
+#
+# Copy this file to ~/.config/aimlink/config.toml and adjust it, or pass
+# another file with `aimlink --config <path>`.
+#
+# Input names are Linux input codes: KEY_* for keys, BTN_LEFT / BTN_RIGHT /
+# BTN_MIDDLE / BTN_SIDE / BTN_EXTRA for mouse buttons. `aimlink --list-keys`
+# prints every accepted name.
+#
+# Actions:
+#   buttons   cross circle square triangle l1 r1 l3 r3 create options ps
+#             dpad_up dpad_down dpad_left dpad_right
+#   triggers  l2 r2
+#   sticks    left_stick_up/down/left/right, right_stick_up/down/left/right
+#   modifier  left_stick_scale:<0..1>, right_stick_scale:<0..1>  (e.g. walk)
+#   layers    toggle_layer:<name>  (press to enter, press again to leave)
+
+# Releasing this key switches capture on and off. While capture is on the
+# keyboard and mouse only drive the gamepad; press it again to get them back.
+capture_toggle = "KEY_F8"
+
+# Gamepad update interval in milliseconds (1-50).
+tick_ms = 4
+
+[aim]
+# Stick deflection for a mouse speed of 1 count per millisecond.
+sensitivity = 0.15
+# Response curve: below 1 boosts small, precise movements.
+exponent = 0.8
+# Part of the stick range the game ignores; motion always starts past it.
+inner_deadzone = 0.12
+# 0 = raw, closer to 1 = smoother but laggier.
+smoothing = 0.5
+# Vertical sensitivity relative to horizontal.
+vertical_ratio = 1.0
+invert_y = false
+
+[devices]
+# Only use input devices whose name contains one of these strings.
+# Empty means every keyboard and mouse.
+include = []
+
+# On foot (GTA-style layout).
+[bindings]
+KEY_W = "left_stick_up"
+KEY_S = "left_stick_down"
+KEY_A = "left_stick_left"
+KEY_D = "left_stick_right"
+KEY_LEFTALT = "left_stick_scale:0.45"
+BTN_LEFT = "r2"
+BTN_RIGHT = "l2"
+BTN_MIDDLE = "r3"
+BTN_SIDE = "l1"
+KEY_LEFTSHIFT = "cross"
+KEY_SPACE = "square"
+KEY_F = "triangle"
+KEY_R = "circle"
+KEY_Q = "r1"
+KEY_TAB = "l1"
+KEY_LEFTCTRL = "l3"
+KEY_C = "r3"
+KEY_E = "dpad_right"
+KEY_T = "dpad_up"
+KEY_G = "dpad_left"
+KEY_X = "dpad_down"
+KEY_UP = "dpad_up"
+KEY_DOWN = "dpad_down"
+KEY_LEFT = "dpad_left"
+KEY_RIGHT = "dpad_right"
+KEY_ESC = "options"
+KEY_BACKSPACE = "create"
+KEY_HOME = "ps"
+KEY_CAPSLOCK = "toggle_layer:vehicle"
+
+# Driving: throttle and brake move to the triggers.
+[layers.vehicle]
+KEY_W = "r2"
+KEY_S = "l2"
+KEY_SPACE = "r1"
+KEY_LEFTSHIFT = "cross"
+KEY_H = "l3"

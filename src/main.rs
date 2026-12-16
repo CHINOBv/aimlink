@@ -1,3 +1,146 @@
+use std::f32::consts::TAU;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use evdev::KeyCode;
+
+use aimlink::adapters::config::{self, DEFAULT_CONFIG, Profile};
+use aimlink::adapters::evdev_input::{self, EvdevInput};
+use aimlink::adapters::uinput_pad::UinputPad;
+use aimlink::app::Runtime;
+use aimlink::domain::mapper::Mapper;
+use aimlink::domain::pad::{PadState, StickVector};
+use aimlink::ports::{SystemClock, VirtualPad};
+
+/// Highest key code defined by the Linux input subsystem (`KEY_MAX`).
+const LINUX_KEY_MAX: u16 = 0x2ff;
+
+const USAGE: &str = "\
+aimlink - keyboard and mouse as a virtual gamepad (mouse = right stick)
+
+Usage:
+  aimlink [--config <path>]     run (default config: ~/.config/aimlink/config.toml)
+  aimlink --list-devices        show the keyboards and mice that can be used
+  aimlink --list-keys           show every input name accepted in the config
+  aimlink --test-pad            create the gamepad and spin its right stick for a few seconds
+  aimlink --print-default-config
+  aimlink --help
+
+Release the capture key (F8 by default) to switch capture on and off.";
+
+enum Command {
+    Run { config: Option<PathBuf> },
+    ListDevices,
+    ListKeys,
+    TestPad,
+    PrintDefaultConfig,
+    Help,
+}
+
 fn main() {
-    println!("Hello, world!");
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if let Err(error) = run() {
+        log::error!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    match parse_args(std::env::args().skip(1))? {
+        Command::Run { config } => start(config),
+        Command::ListDevices => {
+            for device in evdev_input::list_devices() {
+                println!(
+                    "{:<9} {:<20} {}",
+                    format!("{:?}", device.kind),
+                    device.path.display(),
+                    device.name
+                );
+            }
+            Ok(())
+        }
+        Command::ListKeys => {
+            (0..=LINUX_KEY_MAX)
+                .map(|code| format!("{:?}", KeyCode::new(code)))
+                .filter(|name| name.starts_with("KEY_") || name.starts_with("BTN_"))
+                .for_each(|name| println!("{name}"));
+            Ok(())
+        }
+        Command::TestPad => test_pad(),
+        Command::PrintDefaultConfig => {
+            print!("{DEFAULT_CONFIG}");
+            Ok(())
+        }
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    }
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
+    let command = match args.next().as_deref() {
+        None => Command::Run { config: None },
+        Some("--config") => Command::Run {
+            config: Some(args.next().context("--config needs a path")?.into()),
+        },
+        Some("--list-devices") => Command::ListDevices,
+        Some("--list-keys") => Command::ListKeys,
+        Some("--test-pad") => Command::TestPad,
+        Some("--print-default-config") => Command::PrintDefaultConfig,
+        Some("-h" | "--help") => Command::Help,
+        Some(other) => bail!("unknown argument `{other}`\n\n{USAGE}"),
+    };
+    if let Some(extra) = args.next() {
+        bail!("unexpected argument `{extra}`\n\n{USAGE}");
+    }
+    Ok(command)
+}
+
+fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let profile = load_profile(config_path)?;
+    let pad = UinputPad::create()?;
+    let input = EvdevInput::open(&profile.device_filter)?;
+    let mapper = Mapper::new(profile.bindings, profile.aim);
+
+    log::info!("virtual gamepad ready; release the capture key to start");
+    Runtime::new(input, pad, SystemClock, mapper, profile.runtime).run()
+}
+
+fn load_profile(explicit: Option<PathBuf>) -> anyhow::Result<Profile> {
+    if let Some(path) = explicit {
+        log::info!("config: {}", path.display());
+        return Ok(config::load_file(&path)?);
+    }
+    match config::default_path() {
+        Some(path) if path.exists() => {
+            log::info!("config: {}", path.display());
+            Ok(config::load_file(&path)?)
+        }
+        _ => {
+            log::info!("config: built-in defaults (see `aimlink --print-default-config`)");
+            Ok(config::parse(DEFAULT_CONFIG)?)
+        }
+    }
+}
+
+/// Spins the right stick so the virtual gamepad can be checked in any client
+/// without touching the keyboard or mouse.
+fn test_pad() -> anyhow::Result<()> {
+    const DURATION: Duration = Duration::from_secs(8);
+    const FRAME: Duration = Duration::from_millis(10);
+
+    let mut pad = UinputPad::create()?;
+    log::info!("virtual gamepad created; spinning the right stick for 8 seconds");
+    let start = Instant::now();
+    while start.elapsed() < DURATION {
+        let angle = start.elapsed().as_secs_f32() * TAU;
+        pad.publish(&PadState {
+            right_stick: StickVector::new(angle.cos(), angle.sin()).scaled(0.8),
+            ..PadState::NEUTRAL
+        })?;
+        std::thread::sleep(FRAME);
+    }
+    pad.publish(&PadState::NEUTRAL)
 }

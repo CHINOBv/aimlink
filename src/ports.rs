@@ -1,0 +1,36 @@
+//! Boundaries between the runtime and the outside world.
+
+use std::time::{Duration, Instant};
+
+use crate::domain::input::InputEvent;
+use crate::domain::pad::PadState;
+
+/// Source of physical keyboard and mouse events.
+pub trait InputSource {
+    /// Waits up to `timeout` and returns the events that arrived meanwhile.
+    fn poll(&mut self, timeout: Duration) -> anyhow::Result<Vec<InputEvent>>;
+
+    /// When captured, events are consumed exclusively by this program instead
+    /// of reaching the desktop.
+    fn set_captured(&mut self, captured: bool) -> anyhow::Result<()>;
+}
+
+/// Virtual gamepad that games and streaming clients can read.
+pub trait VirtualPad {
+    fn publish(&mut self, state: &PadState) -> anyhow::Result<()>;
+}
+
+/// Monotonic time source, injectable for tests.
+pub trait Clock {
+    fn now(&self) -> Instant;
+}
+
+/// The real system clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}

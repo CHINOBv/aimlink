@@ -1,0 +1,277 @@
+//! Runtime loop: reads input, drives the mapper at a fixed tick and publishes
+//! gamepad states.
+
+use std::time::{Duration, Instant};
+
+use crate::domain::input::{InputCode, InputEvent};
+use crate::domain::mapper::Mapper;
+use crate::domain::pad::PadState;
+use crate::ports::{Clock, InputSource, VirtualPad};
+
+/// Runtime parameters that are not part of the mapping itself.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeSettings {
+    /// Key that switches capture on and off. It acts on release so the
+    /// desktop never sees a press without its matching release.
+    pub capture_toggle: InputCode,
+    /// Interval between gamepad updates.
+    pub tick: Duration,
+}
+
+pub struct Runtime<I, P, C> {
+    input: I,
+    pad: P,
+    clock: C,
+    mapper: Mapper,
+    settings: RuntimeSettings,
+    captured: bool,
+    last_published: Option<PadState>,
+    last_tick: Instant,
+    next_tick: Instant,
+}
+
+impl<I: InputSource, P: VirtualPad, C: Clock> Runtime<I, P, C> {
+    pub fn new(input: I, pad: P, clock: C, mapper: Mapper, settings: RuntimeSettings) -> Self {
+        let now = clock.now();
+        Self {
+            input,
+            pad,
+            clock,
+            mapper,
+            settings,
+            captured: false,
+            last_published: None,
+            last_tick: now,
+            next_tick: now,
+        }
+    }
+
+    pub fn run(&mut self) -> anyhow::Result<()> {
+        loop {
+            self.step()?;
+        }
+    }
+
+    /// One iteration: wait for input until the next tick, apply it, and emit
+    /// a new state when the tick is due.
+    pub fn step(&mut self) -> anyhow::Result<()> {
+        let timeout = self.next_tick.saturating_duration_since(self.clock.now());
+        for event in self.input.poll(timeout)? {
+            self.handle(event)?;
+        }
+
+        let now = self.clock.now();
+        if now >= self.next_tick {
+            let elapsed = now - self.last_tick;
+            self.last_tick = now;
+            // Schedule from `now` rather than the missed deadline so a stall
+            // never causes a burst of catch-up ticks.
+            self.next_tick = now + self.settings.tick;
+            let state = if self.captured {
+                self.mapper.tick(elapsed)
+            } else {
+                PadState::NEUTRAL
+            };
+            self.publish_if_changed(state)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_captured(&self) -> bool {
+        self.captured
+    }
+
+    fn handle(&mut self, event: InputEvent) -> anyhow::Result<()> {
+        match event {
+            InputEvent::Key { code, pressed } if code == self.settings.capture_toggle => {
+                if !pressed {
+                    self.toggle_capture()?;
+                }
+            }
+            _ if self.captured => self.mapper.handle(event),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn toggle_capture(&mut self) -> anyhow::Result<()> {
+        let captured = !self.captured;
+        self.input.set_captured(captured)?;
+        self.captured = captured;
+        self.mapper.reset();
+        if captured {
+            log::info!("capture ON: keyboard and mouse drive the virtual gamepad");
+        } else {
+            log::info!("capture OFF: keyboard and mouse returned to the desktop");
+            self.publish_if_changed(PadState::NEUTRAL)?;
+        }
+        Ok(())
+    }
+
+    fn publish_if_changed(&mut self, state: PadState) -> anyhow::Result<()> {
+        if self.last_published != Some(state) {
+            self.pad.publish(&state)?;
+            self.last_published = Some(state);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::domain::aim::AimSettings;
+    use crate::domain::binding::{Action, Bindings};
+    use crate::domain::pad::PadButton;
+
+    const TOGGLE: InputCode = InputCode(66);
+    const KEY_SPACE: InputCode = InputCode(57);
+    const TICK: Duration = Duration::from_millis(4);
+
+    #[derive(Clone)]
+    struct FakeClock(Rc<Cell<Instant>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    /// Returns one scripted batch per poll and lets the timeout elapse.
+    struct FakeInput {
+        clock: FakeClock,
+        batches: VecDeque<Vec<InputEvent>>,
+        captured: Rc<RefCell<Vec<bool>>>,
+    }
+
+    impl InputSource for FakeInput {
+        fn poll(&mut self, timeout: Duration) -> anyhow::Result<Vec<InputEvent>> {
+            let now = self.clock.0.get();
+            self.clock
+                .0
+                .set(now + timeout.max(Duration::from_millis(1)));
+            Ok(self.batches.pop_front().unwrap_or_default())
+        }
+
+        fn set_captured(&mut self, captured: bool) -> anyhow::Result<()> {
+            self.captured.borrow_mut().push(captured);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakePad(Rc<RefCell<Vec<PadState>>>);
+
+    impl VirtualPad for FakePad {
+        fn publish(&mut self, state: &PadState) -> anyhow::Result<()> {
+            self.0.borrow_mut().push(*state);
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        runtime: Runtime<FakeInput, FakePad, FakeClock>,
+        published: Rc<RefCell<Vec<PadState>>>,
+        captured: Rc<RefCell<Vec<bool>>>,
+    }
+
+    fn harness(batches: Vec<Vec<InputEvent>>) -> Harness {
+        let clock = FakeClock(Rc::new(Cell::new(Instant::now())));
+        let captured = Rc::new(RefCell::new(Vec::new()));
+        let input = FakeInput {
+            clock: clock.clone(),
+            batches: batches.into(),
+            captured: Rc::clone(&captured),
+        };
+        let pad = FakePad::default();
+        let published = Rc::clone(&pad.0);
+        let mut bindings = Bindings::default();
+        bindings.bind(KEY_SPACE, Action::Button(PadButton::Cross));
+        let mapper = Mapper::new(bindings, AimSettings::default());
+        let settings = RuntimeSettings {
+            capture_toggle: TOGGLE,
+            tick: TICK,
+        };
+        Harness {
+            runtime: Runtime::new(input, pad, clock, mapper, settings),
+            published,
+            captured,
+        }
+    }
+
+    fn key(code: InputCode, pressed: bool) -> InputEvent {
+        InputEvent::Key { code, pressed }
+    }
+
+    fn run_steps(harness: &mut Harness, steps: usize) {
+        for _ in 0..steps {
+            harness.runtime.step().unwrap();
+        }
+    }
+
+    fn cross_pressed(state: &PadState) -> bool {
+        state.buttons.contains(PadButton::Cross)
+    }
+
+    #[test]
+    fn input_is_ignored_until_capture_is_enabled() {
+        let mut h = harness(vec![vec![key(KEY_SPACE, true)]]);
+
+        run_steps(&mut h, 3);
+
+        assert!(!h.runtime.is_captured());
+        assert!(h.published.borrow().iter().all(|s| *s == PadState::NEUTRAL));
+    }
+
+    #[test]
+    fn capture_toggles_on_release_not_on_press() {
+        let mut h = harness(vec![vec![key(TOGGLE, true)], vec![]]);
+        run_steps(&mut h, 2);
+        assert!(!h.runtime.is_captured());
+
+        let mut h = harness(vec![vec![key(TOGGLE, true)], vec![key(TOGGLE, false)]]);
+        run_steps(&mut h, 2);
+        assert!(h.runtime.is_captured());
+        assert_eq!(*h.captured.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn captured_input_reaches_the_virtual_pad() {
+        let mut h = harness(vec![
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+            vec![key(KEY_SPACE, true)],
+        ]);
+
+        run_steps(&mut h, 3);
+
+        assert!(h.published.borrow().iter().any(cross_pressed));
+    }
+
+    #[test]
+    fn disabling_capture_releases_held_input_and_the_devices() {
+        let mut h = harness(vec![
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+            vec![key(KEY_SPACE, true)],
+            vec![key(TOGGLE, true), key(TOGGLE, false)],
+        ]);
+
+        run_steps(&mut h, 4);
+
+        assert!(!h.runtime.is_captured());
+        assert_eq!(*h.captured.borrow(), vec![true, false]);
+        assert_eq!(h.published.borrow().last(), Some(&PadState::NEUTRAL));
+    }
+
+    #[test]
+    fn unchanged_states_are_published_once() {
+        let mut h = harness(vec![]);
+
+        run_steps(&mut h, 10);
+
+        assert_eq!(h.published.borrow().len(), 1);
+    }
+}

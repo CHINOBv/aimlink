@@ -1,0 +1,398 @@
+//! TOML configuration file, translated into domain types.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use evdev::KeyCode;
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::app::RuntimeSettings;
+use crate::domain::aim::{AimSettings, AimSettingsError};
+use crate::domain::binding::{Action, Bindings, BindingsError, LayerId};
+use crate::domain::input::InputCode;
+use crate::domain::pad::{Direction, PadButton, Stick, Trigger};
+
+/// The configuration shipped with the program, also used when the user has
+/// no configuration file.
+pub const DEFAULT_CONFIG: &str = include_str!("../../config/default.toml");
+
+const TICK_RANGE_MS: std::ops::RangeInclusive<u64> = 1..=50;
+
+/// Everything the program needs, validated.
+#[derive(Debug)]
+pub struct Profile {
+    pub runtime: RuntimeSettings,
+    pub aim: AimSettings,
+    pub bindings: Bindings,
+    pub device_filter: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid configuration syntax: {0}")]
+    Syntax(#[from] toml::de::Error),
+    #[error("unknown input `{0}` (run `aimlink --list-keys` for valid names)")]
+    UnknownInput(String),
+    #[error("`{input}`: unknown action `{action}`")]
+    UnknownAction { input: String, action: String },
+    #[error("`{input}`: scale must be in (0, 1] (got `{value}`)")]
+    InvalidScale { input: String, value: String },
+    #[error("tick_ms must be within 1..=50 (got {0})")]
+    TickOutOfRange(u64),
+    #[error("capture_toggle `{0}` must not also be bound to an action")]
+    ToggleKeyBound(String),
+    #[error(transparent)]
+    Aim(#[from] AimSettingsError),
+    #[error(transparent)]
+    Bindings(#[from] BindingsError),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_toggle")]
+    capture_toggle: String,
+    #[serde(default = "default_tick_ms")]
+    tick_ms: u64,
+    #[serde(default)]
+    aim: RawAim,
+    #[serde(default)]
+    devices: RawDevices,
+    #[serde(default)]
+    bindings: BTreeMap<String, String>,
+    #[serde(default)]
+    layers: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn default_toggle() -> String {
+    "KEY_F8".to_owned()
+}
+
+fn default_tick_ms() -> u64 {
+    4
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAim {
+    sensitivity: f32,
+    exponent: f32,
+    inner_deadzone: f32,
+    smoothing: f32,
+    vertical_ratio: f32,
+    invert_y: bool,
+}
+
+impl Default for RawAim {
+    fn default() -> Self {
+        let defaults = AimSettings::default();
+        Self {
+            sensitivity: defaults.sensitivity,
+            exponent: defaults.exponent,
+            inner_deadzone: defaults.inner_deadzone,
+            smoothing: defaults.smoothing,
+            vertical_ratio: defaults.vertical_ratio,
+            invert_y: defaults.invert_y,
+        }
+    }
+}
+
+impl From<RawAim> for AimSettings {
+    fn from(raw: RawAim) -> Self {
+        Self {
+            sensitivity: raw.sensitivity,
+            exponent: raw.exponent,
+            inner_deadzone: raw.inner_deadzone,
+            smoothing: raw.smoothing,
+            vertical_ratio: raw.vertical_ratio,
+            invert_y: raw.invert_y,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDevices {
+    include: Vec<String>,
+}
+
+/// Default location: `$XDG_CONFIG_HOME/aimlink/config.toml`, falling back to
+/// `~/.config/aimlink/config.toml`.
+pub fn default_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("aimlink").join("config.toml"))
+}
+
+pub fn load_file(path: &Path) -> Result<Profile, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> Result<Profile, ConfigError> {
+    let raw: RawConfig = toml::from_str(text)?;
+
+    if !TICK_RANGE_MS.contains(&raw.tick_ms) {
+        return Err(ConfigError::TickOutOfRange(raw.tick_ms));
+    }
+    let aim = AimSettings::from(raw.aim);
+    aim.validate()?;
+
+    let capture_toggle = parse_input(&raw.capture_toggle)?;
+    let bindings = build_bindings(&raw.bindings, &raw.layers)?;
+    if bindings.is_bound(capture_toggle) {
+        return Err(ConfigError::ToggleKeyBound(raw.capture_toggle));
+    }
+
+    Ok(Profile {
+        runtime: RuntimeSettings {
+            capture_toggle,
+            tick: Duration::from_millis(raw.tick_ms),
+        },
+        aim,
+        bindings,
+        device_filter: raw.devices.include,
+    })
+}
+
+fn build_bindings(
+    base: &BTreeMap<String, String>,
+    layers: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<Bindings, ConfigError> {
+    let mut bindings = Bindings::default();
+    // Declare every layer first so any binding can toggle any layer.
+    let layer_ids = layers
+        .keys()
+        .map(|name| Ok((name.as_str(), bindings.add_layer(name)?)))
+        .collect::<Result<Vec<(&str, LayerId)>, ConfigError>>()?;
+
+    for (input, action) in base {
+        let action = parse_action(input, action, &bindings)?;
+        bindings.bind(parse_input(input)?, action);
+    }
+    for (name, layer) in layer_ids {
+        for (input, action) in &layers[name] {
+            let action = parse_action(input, action, &bindings)?;
+            bindings.bind_in_layer(layer, parse_input(input)?, action);
+        }
+    }
+    Ok(bindings)
+}
+
+fn parse_input(name: &str) -> Result<InputCode, ConfigError> {
+    KeyCode::from_str(name)
+        .map(|key| InputCode(key.code()))
+        .map_err(|_| ConfigError::UnknownInput(name.to_owned()))
+}
+
+fn parse_action(input: &str, text: &str, bindings: &Bindings) -> Result<Action, ConfigError> {
+    let unknown = || ConfigError::UnknownAction {
+        input: input.to_owned(),
+        action: text.to_owned(),
+    };
+
+    if let Some((kind, argument)) = text.split_once(':') {
+        return match kind {
+            "toggle_layer" => Ok(Action::ToggleLayer(bindings.require_layer(argument)?)),
+            "left_stick_scale" => Ok(Action::StickScale(
+                Stick::Left,
+                parse_scale(input, argument)?,
+            )),
+            "right_stick_scale" => Ok(Action::StickScale(
+                Stick::Right,
+                parse_scale(input, argument)?,
+            )),
+            _ => Err(unknown()),
+        };
+    }
+
+    if let Some(button) = parse_button(text) {
+        return Ok(Action::Button(button));
+    }
+    match text {
+        "l2" => return Ok(Action::Trigger(Trigger::L2)),
+        "r2" => return Ok(Action::Trigger(Trigger::R2)),
+        _ => {}
+    }
+    parse_stick_push(text).ok_or_else(unknown)
+}
+
+fn parse_button(text: &str) -> Option<PadButton> {
+    Some(match text {
+        "cross" => PadButton::Cross,
+        "circle" => PadButton::Circle,
+        "square" => PadButton::Square,
+        "triangle" => PadButton::Triangle,
+        "l1" => PadButton::L1,
+        "r1" => PadButton::R1,
+        "l3" => PadButton::L3,
+        "r3" => PadButton::R3,
+        "create" => PadButton::Create,
+        "options" => PadButton::Options,
+        "ps" => PadButton::Ps,
+        "dpad_up" => PadButton::DpadUp,
+        "dpad_down" => PadButton::DpadDown,
+        "dpad_left" => PadButton::DpadLeft,
+        "dpad_right" => PadButton::DpadRight,
+        _ => return None,
+    })
+}
+
+fn parse_stick_push(text: &str) -> Option<Action> {
+    let (stick, direction) = if let Some(rest) = text.strip_prefix("left_stick_") {
+        (Stick::Left, rest)
+    } else {
+        (Stick::Right, text.strip_prefix("right_stick_")?)
+    };
+    let direction = match direction {
+        "up" => Direction::Up,
+        "down" => Direction::Down,
+        "left" => Direction::Left,
+        "right" => Direction::Right,
+        _ => return None,
+    };
+    Some(Action::StickPush(stick, direction))
+}
+
+fn parse_scale(input: &str, value: &str) -> Result<f32, ConfigError> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|scale| *scale > 0.0 && *scale <= 1.0)
+        .ok_or_else(|| ConfigError::InvalidScale {
+            input: input.to_owned(),
+            value: value.to_owned(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(name: &str) -> InputCode {
+        parse_input(name).unwrap()
+    }
+
+    #[test]
+    fn shipped_default_config_is_valid() {
+        let profile = parse(DEFAULT_CONFIG).unwrap();
+
+        assert_eq!(profile.runtime.capture_toggle, code("KEY_F8"));
+        assert_eq!(profile.runtime.tick, Duration::from_millis(4));
+        assert_eq!(
+            profile.bindings.resolve(code("BTN_LEFT"), None),
+            Some(Action::Trigger(Trigger::R2))
+        );
+        let vehicle = profile.bindings.layer_id("vehicle").unwrap();
+        assert_eq!(
+            profile.bindings.resolve(code("KEY_W"), Some(vehicle)),
+            Some(Action::Trigger(Trigger::R2))
+        );
+    }
+
+    #[test]
+    fn empty_config_uses_defaults() {
+        let profile = parse("").unwrap();
+
+        assert_eq!(profile.aim, AimSettings::default());
+        assert_eq!(profile.runtime.capture_toggle, code("KEY_F8"));
+    }
+
+    #[test]
+    fn every_action_kind_parses() {
+        let profile = parse(
+            r#"
+            [bindings]
+            KEY_A = "triangle"
+            KEY_B = "l2"
+            KEY_C = "right_stick_down"
+            KEY_D = "left_stick_scale:0.5"
+            KEY_E = "toggle_layer:boat"
+            [layers.boat]
+            KEY_A = "dpad_up"
+            "#,
+        )
+        .unwrap();
+        let resolve = |name| profile.bindings.resolve(code(name), None);
+
+        assert_eq!(resolve("KEY_A"), Some(Action::Button(PadButton::Triangle)));
+        assert_eq!(resolve("KEY_B"), Some(Action::Trigger(Trigger::L2)));
+        assert_eq!(
+            resolve("KEY_C"),
+            Some(Action::StickPush(Stick::Right, Direction::Down))
+        );
+        assert_eq!(resolve("KEY_D"), Some(Action::StickScale(Stick::Left, 0.5)));
+        assert!(matches!(resolve("KEY_E"), Some(Action::ToggleLayer(_))));
+    }
+
+    #[test]
+    fn unknown_input_names_are_rejected() {
+        let error = parse("[bindings]\nKEY_NOPE = \"cross\"").unwrap_err();
+
+        assert!(matches!(error, ConfigError::UnknownInput(name) if name == "KEY_NOPE"));
+    }
+
+    #[test]
+    fn unknown_actions_are_rejected() {
+        let error = parse("[bindings]\nKEY_A = \"jump\"").unwrap_err();
+
+        assert!(matches!(error, ConfigError::UnknownAction { action, .. } if action == "jump"));
+    }
+
+    #[test]
+    fn toggling_an_undeclared_layer_is_rejected() {
+        let error = parse("[bindings]\nKEY_A = \"toggle_layer:boat\"").unwrap_err();
+
+        assert!(matches!(
+            error,
+            ConfigError::Bindings(BindingsError::UnknownLayer(name)) if name == "boat"
+        ));
+    }
+
+    #[test]
+    fn scale_outside_unit_interval_is_rejected() {
+        let error = parse("[bindings]\nKEY_A = \"left_stick_scale:1.5\"").unwrap_err();
+
+        assert!(matches!(error, ConfigError::InvalidScale { .. }));
+    }
+
+    #[test]
+    fn capture_toggle_cannot_be_bound() {
+        let error = parse("[layers.car]\nKEY_F8 = \"cross\"").unwrap_err();
+
+        assert!(matches!(error, ConfigError::ToggleKeyBound(_)));
+    }
+
+    #[test]
+    fn invalid_aim_and_tick_values_are_rejected() {
+        assert!(matches!(
+            parse("[aim]\nsmoothing = 1.0").unwrap_err(),
+            ConfigError::Aim(AimSettingsError::Smoothing(_))
+        ));
+        assert!(matches!(
+            parse("tick_ms = 0").unwrap_err(),
+            ConfigError::TickOutOfRange(0)
+        ));
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        assert!(matches!(
+            parse("[aim]\nsensitivty = 0.2").unwrap_err(),
+            ConfigError::Syntax(_)
+        ));
+    }
+}
