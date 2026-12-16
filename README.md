@@ -53,6 +53,7 @@ aimlink --config gta.toml     # run with a specific file
 aimlink --list-devices        # keyboards and mice it can use
 aimlink --list-keys           # input names accepted in the config
 aimlink --analog-monitor      # live key travel of an EPOMAKER HE68
+aimlink --ui                  # web UI: 3D gamepad to edit bindings, plus tuning
 aimlink --tune                # terminal UI to tune aim, driving and analog keys
 aimlink --print-default-config > ~/.config/aimlink/config.toml
 ```
@@ -67,6 +68,17 @@ the aim mid-game, by hand or with `aimlink --tune` in another terminal
 keeps your comments); an invalid file keeps the previous settings and shows the
 error. Device choices (`[devices]`, `[analog]`) and `notifications` apply
 after a restart.
+
+**Configuration UI.** `aimlink --ui` opens a local page in your browser with
+a 3D gamepad: click a button or stick to see which keys drive it, add an input
+by pressing a key, clicking a mouse button or scrolling, and switch between
+the on-foot and vehicle layouts. A second section tunes the aim, driving ramps
+and analog keys with sliders. Every change is validated and saved at once
+(keeping your comments), and a running `aimlink` applies it immediately. The
+page is served only on `127.0.0.1` and every change requires the secret token
+in the link the command prints; set `AIMLINK_NO_OPEN=1` to only print it. On a computer
+shared with other users, set it and paste the link yourself: the browser
+launcher's command line, which includes the token, is visible to them.
 
 Set `RUST_LOG=debug` for more detail.
 
@@ -174,9 +186,12 @@ The code follows a ports-and-adapters layout:
 | `src/ports.rs` | `InputSource`, `VirtualPad` and `Clock` contracts |
 | `src/app.rs` | Runtime loop: capture toggle, fixed tick, publish on change |
 | `src/adapters/` | evdev input, HE68 analog keys, uinput gamepad, notifications and TOML configuration |
+| `ui/` | web configuration UI (vanilla JS, three.js), embedded in the binary |
 | `src/main.rs` | Command line and wiring |
 | `config/default.toml` | Built-in configuration |
 
 ## License
 
 [MIT](LICENSE)
+
+Bundles [three.js](https://threejs.org) r170 (`ui/vendor/three.module.min.js`), MIT License, Copyright 2010-2024 Three.js Authors.
