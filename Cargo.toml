@@ -2,6 +2,12 @@
 name = "aimlink"
 version = "0.1.0"
 edition = "2024"
+description = "Keyboard and mouse as a virtual gamepad on Linux, with mouse aim on the right stick (e.g. for PS5 Remote Play via chiaki-ng)"
+license = "MIT"
+repository = "https://github.com/CHINOBv/aimlink"
+readme = "README.md"
+keywords = ["gamepad", "uinput", "evdev", "remote-play", "chiaki"]
+categories = ["command-line-utilities", "games"]
 
 [dependencies]
 anyhow = "1.0.105"

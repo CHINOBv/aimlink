@@ -148,3 +148,7 @@ The code follows a ports-and-adapters layout:
 | `src/adapters/` | evdev input, uinput gamepad and TOML configuration |
 | `src/main.rs` | Command line and wiring |
 | `config/default.toml` | Built-in configuration |
+
+## License
+
+[MIT](LICENSE)
