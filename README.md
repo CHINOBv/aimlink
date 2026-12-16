@@ -87,6 +87,25 @@ to the on-foot layout. Set `notifications = false` to disable the popups.
 Any key can trigger several actions with a list, e.g.
 `KEY_F = ["triangle", "toggle_layer:vehicle"]`.
 
+**Ramps.** Keys are on/off, so throttle and steering would jump between 0 and
+100 %. In the vehicle layout they ramp instead: holding W builds up throttle,
+a tap gives a little, and steering eases in and back to centre. Tune or
+disable them per layout:
+
+```toml
+[ramps.vehicle]
+trigger_rise_ms = 350   # throttle/brake from 0 to 100 %
+trigger_fall_ms = 100   # back to 0 on release
+steer_rise_ms = 180     # centre to full lock
+steer_return_ms = 120   # full lock back to centre
+```
+
+**Analog (Hall effect) keyboards.** The core already accepts per-key
+pressure (0-100 %) and applies it to triggers and sticks. Reading it from a
+device is not implemented yet, because keyboards expose analog values in
+different ways (or not at all); contributions for specific models are
+welcome.
+
 ## Tuning the aim
 
 All settings live under `[aim]` in the config file. Tune one at a time:

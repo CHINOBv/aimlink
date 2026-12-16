@@ -14,6 +14,7 @@ use crate::domain::aim::{AimSettings, AimSettingsError};
 use crate::domain::binding::{Action, Bindings, BindingsError, LayerId};
 use crate::domain::input::InputCode;
 use crate::domain::pad::{Direction, PadButton, Stick, Trigger};
+use crate::domain::ramp::{RampSettings, RampSettingsError};
 
 /// The configuration shipped with the program, also used when the user has
 /// no configuration file.
@@ -30,6 +31,8 @@ pub struct Profile {
     pub device_filter: Vec<String>,
     /// Show desktop notifications when capture or the layer changes.
     pub notifications: bool,
+    /// Trigger and steering ramps per layer.
+    pub ramps: Vec<(LayerId, RampSettings)>,
 }
 
 #[derive(Debug, Error)]
@@ -55,6 +58,11 @@ pub enum ConfigError {
     ToggleKeyBound(String),
     #[error(transparent)]
     Aim(#[from] AimSettingsError),
+    #[error("ramps.{layer}: {source}")]
+    Ramp {
+        layer: String,
+        source: RampSettingsError,
+    },
     #[error(transparent)]
     Bindings(#[from] BindingsError),
 }
@@ -76,6 +84,29 @@ struct RawConfig {
     bindings: BTreeMap<String, RawActions>,
     #[serde(default)]
     layers: BTreeMap<String, BTreeMap<String, RawActions>>,
+    #[serde(default)]
+    ramps: BTreeMap<String, RawRamp>,
+}
+
+/// Ramp durations in milliseconds; omitted fields respond immediately.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRamp {
+    trigger_rise_ms: u64,
+    trigger_fall_ms: u64,
+    steer_rise_ms: u64,
+    steer_return_ms: u64,
+}
+
+impl From<&RawRamp> for RampSettings {
+    fn from(raw: &RawRamp) -> Self {
+        Self {
+            trigger_rise: Duration::from_millis(raw.trigger_rise_ms),
+            trigger_fall: Duration::from_millis(raw.trigger_fall_ms),
+            steer_rise: Duration::from_millis(raw.steer_rise_ms),
+            steer_return: Duration::from_millis(raw.steer_return_ms),
+        }
+    }
 }
 
 /// A binding value: one action, or a list triggered together in order.
@@ -183,6 +214,7 @@ pub fn parse(text: &str) -> Result<Profile, ConfigError> {
     if bindings.is_bound(capture_toggle) {
         return Err(ConfigError::ToggleKeyBound(raw.capture_toggle));
     }
+    let ramps = build_ramps(&raw.ramps, &bindings)?;
 
     Ok(Profile {
         runtime: RuntimeSettings {
@@ -193,7 +225,25 @@ pub fn parse(text: &str) -> Result<Profile, ConfigError> {
         bindings,
         device_filter: raw.devices.include,
         notifications: raw.notifications,
+        ramps,
     })
+}
+
+fn build_ramps(
+    raw: &BTreeMap<String, RawRamp>,
+    bindings: &Bindings,
+) -> Result<Vec<(LayerId, RampSettings)>, ConfigError> {
+    raw.iter()
+        .map(|(layer, ramp)| {
+            let id = bindings.require_layer(layer)?;
+            let settings = RampSettings::from(ramp);
+            settings.validate().map_err(|source| ConfigError::Ramp {
+                layer: layer.clone(),
+                source,
+            })?;
+            Ok((id, settings))
+        })
+        .collect()
 }
 
 fn build_bindings(
@@ -487,6 +537,45 @@ mod tests {
         assert!(matches!(
             parse("[aim]\nsensitivty = 0.2").unwrap_err(),
             ConfigError::Syntax(_)
+        ));
+    }
+
+    #[test]
+    fn ramps_parse_per_layer_in_milliseconds() {
+        let profile = parse(
+            r#"
+            [layers.car]
+            KEY_W = "r2"
+            [ramps.car]
+            trigger_rise_ms = 400
+            steer_return_ms = 150
+            "#,
+        )
+        .unwrap();
+        let car = profile.bindings.layer_id("car").unwrap();
+
+        assert_eq!(
+            profile.ramps,
+            vec![(
+                car,
+                RampSettings {
+                    trigger_rise: Duration::from_millis(400),
+                    steer_return: Duration::from_millis(150),
+                    ..RampSettings::default()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn ramps_for_unknown_layers_or_too_slow_are_rejected() {
+        assert!(matches!(
+            parse("[ramps.boat]\ntrigger_rise_ms = 100").unwrap_err(),
+            ConfigError::Bindings(BindingsError::UnknownLayer(name)) if name == "boat"
+        ));
+        assert!(matches!(
+            parse("[layers.car]\nKEY_W = \"r2\"\n[ramps.car]\nsteer_rise_ms = 9000").unwrap_err(),
+            ConfigError::Ramp { layer, .. } if layer == "car"
         ));
     }
 }

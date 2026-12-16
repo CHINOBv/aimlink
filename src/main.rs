@@ -103,7 +103,10 @@ fn start(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let profile = load_profile(config_path)?;
     let pad = UinputPad::create()?;
     let input = EvdevInput::open(&profile.device_filter)?;
-    let mapper = Mapper::new(profile.bindings, profile.aim);
+    let mapper = profile.ramps.into_iter().fold(
+        Mapper::new(profile.bindings, profile.aim),
+        |mapper, (layer, ramp)| mapper.with_ramps(layer, ramp),
+    );
 
     log::info!("virtual gamepad ready; release the capture key to start");
     let notifier: Box<dyn Notifier> = if profile.notifications {

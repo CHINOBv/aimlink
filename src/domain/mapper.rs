@@ -7,37 +7,32 @@ use super::aim::{AimSettings, MouseAim};
 use super::binding::{Action, Actions, Bindings, LayerId};
 use super::input::{InputCode, InputEvent};
 use super::pad::{Direction, PadState, Stick, StickVector, Trigger};
+use super::ramp::{RampSettings, approach};
 
-/// Digital directions currently held for one stick.
+/// How far each direction of one stick is pushed, in `[0.0, 1.0]`.
 #[derive(Debug, Default, Clone, Copy)]
 struct HeldDirections {
-    up: bool,
-    down: bool,
-    left: bool,
-    right: bool,
+    up: f32,
+    down: f32,
+    left: f32,
+    right: f32,
 }
 
 impl HeldDirections {
-    fn hold(&mut self, direction: Direction) {
-        match direction {
-            Direction::Up => self.up = true,
-            Direction::Down => self.down = true,
-            Direction::Left => self.left = true,
-            Direction::Right => self.right = true,
-        }
+    fn hold(&mut self, direction: Direction, pressure: f32) {
+        let slot = match direction {
+            Direction::Up => &mut self.up,
+            Direction::Down => &mut self.down,
+            Direction::Left => &mut self.left,
+            Direction::Right => &mut self.right,
+        };
+        *slot = slot.max(pressure);
     }
 
-    /// Full deflection towards the held directions; diagonals keep unit length
-    /// and opposite directions cancel out.
+    /// Deflection towards the held directions. Opposite directions cancel
+    /// out and diagonals stay inside the unit circle.
     fn to_vector(self) -> StickVector {
-        let axis = |negative: bool, positive: bool| f32::from(positive) - f32::from(negative);
-        let raw = StickVector::new(axis(self.left, self.right), axis(self.up, self.down));
-        let magnitude = raw.magnitude();
-        if magnitude == 0.0 {
-            raw
-        } else {
-            raw.scaled(1.0 / magnitude)
-        }
+        StickVector::new(self.right - self.left, self.down - self.up).clamped_to_unit_circle()
     }
 }
 
@@ -63,15 +58,33 @@ impl StickInput {
     }
 }
 
+/// An input that is currently down.
+#[derive(Debug, Clone)]
+struct HeldInput {
+    /// Actions resolved when the input was pressed. Remembering them keeps a
+    /// release correct even if the layer changed while the input was held.
+    actions: Actions,
+    /// `1.0` for a regular key; analog keys report how deep they are pressed.
+    pressure: f32,
+}
+
+/// Outputs smoothed by ramps, carried between ticks.
+#[derive(Debug, Default, Clone, Copy)]
+struct RampedOutputs {
+    l2: f32,
+    r2: f32,
+    steer: f32,
+}
+
 /// Stateful translator from input events to gamepad states.
 #[derive(Debug)]
 pub struct Mapper {
     bindings: Bindings,
     aim: MouseAim,
+    ramps: HashMap<LayerId, RampSettings>,
     active_layer: Option<LayerId>,
-    /// Actions resolved when each input was pressed. Remembering them keeps a
-    /// release correct even if the layer changed while the input was held.
-    held: HashMap<InputCode, Actions>,
+    held: HashMap<InputCode, HeldInput>,
+    ramped: RampedOutputs,
     pending_motion: (i32, i32),
 }
 
@@ -80,10 +93,18 @@ impl Mapper {
         Self {
             bindings,
             aim: MouseAim::new(aim),
+            ramps: HashMap::new(),
             active_layer: None,
             held: HashMap::new(),
+            ramped: RampedOutputs::default(),
             pending_motion: (0, 0),
         }
+    }
+
+    /// Smooths triggers and steering while `layer` is active.
+    pub fn with_ramps(mut self, layer: LayerId, settings: RampSettings) -> Self {
+        self.ramps.insert(layer, settings);
+        self
     }
 
     pub fn handle(&mut self, event: InputEvent) {
@@ -91,12 +112,18 @@ impl Mapper {
             InputEvent::Key {
                 code,
                 pressed: true,
-            } => self.press(code),
+            } => self.press(code, 1.0),
             InputEvent::Key {
                 code,
                 pressed: false,
-            } => {
-                self.held.remove(&code);
+            } => self.release(code),
+            InputEvent::Analog { code, pressure } => {
+                let pressure = pressure.clamp(0.0, 1.0);
+                if pressure > 0.0 {
+                    self.press(code, pressure);
+                } else {
+                    self.release(code);
+                }
             }
             InputEvent::Motion { dx, dy } => {
                 self.pending_motion.0 = self.pending_motion.0.saturating_add(dx);
@@ -108,32 +135,12 @@ impl Mapper {
     /// Produces the gamepad state for a tick that lasted `elapsed`, consuming
     /// the mouse motion accumulated since the previous tick.
     pub fn tick(&mut self, elapsed: Duration) -> PadState {
-        let mut state = PadState::NEUTRAL;
-        let mut left = StickInput::default();
-        let mut right = StickInput::default();
-
-        for action in self.held.values().flatten() {
-            match *action {
-                Action::Button(button) => state.buttons.insert(button),
-                Action::Trigger(Trigger::L2) => state.l2 = 1.0,
-                Action::Trigger(Trigger::R2) => state.r2 = 1.0,
-                Action::StickPush(stick, direction) => {
-                    pick(stick, &mut left, &mut right)
-                        .directions
-                        .hold(direction);
-                }
-                Action::StickScale(stick, factor) => {
-                    let input = pick(stick, &mut left, &mut right);
-                    input.scale = input.scale.min(factor);
-                }
-                Action::ToggleLayer(_) => {}
-            }
-        }
+        let mut state = self.target_state();
+        self.apply_ramps(&mut state, elapsed);
 
         let (dx, dy) = std::mem::take(&mut self.pending_motion);
         let mouse = self.aim.update(dx, dy, elapsed);
-        state.left_stick = left.deflection();
-        state.right_stick = right.deflection().combined(mouse);
+        state.right_stick = state.right_stick.combined(mouse);
         state
     }
 
@@ -141,6 +148,7 @@ impl Mapper {
     /// kept so capture can resume where the player left it.
     pub fn reset(&mut self) {
         self.held.clear();
+        self.ramped = RampedOutputs::default();
         self.pending_motion = (0, 0);
         self.aim.reset();
     }
@@ -150,8 +158,78 @@ impl Mapper {
             .map(|layer| self.bindings.layer_name(layer))
     }
 
-    fn press(&mut self, code: InputCode) {
-        if self.held.contains_key(&code) {
+    /// The state the held inputs ask for, before ramps and mouse aim.
+    fn target_state(&self) -> PadState {
+        let mut state = PadState::NEUTRAL;
+        let mut left = StickInput::default();
+        let mut right = StickInput::default();
+
+        for held in self.held.values() {
+            for action in &held.actions {
+                match *action {
+                    Action::Button(button) => state.buttons.insert(button),
+                    Action::Trigger(Trigger::L2) => state.l2 = state.l2.max(held.pressure),
+                    Action::Trigger(Trigger::R2) => state.r2 = state.r2.max(held.pressure),
+                    Action::StickPush(stick, direction) => {
+                        pick(stick, &mut left, &mut right)
+                            .directions
+                            .hold(direction, held.pressure);
+                    }
+                    Action::StickScale(stick, factor) => {
+                        let input = pick(stick, &mut left, &mut right);
+                        input.scale = input.scale.min(factor);
+                    }
+                    Action::ToggleLayer(_) => {}
+                }
+            }
+        }
+
+        state.left_stick = left.deflection();
+        state.right_stick = right.deflection();
+        state
+    }
+
+    /// Limits how fast triggers and steering follow their targets in layers
+    /// with ramps; elsewhere outputs follow immediately.
+    fn apply_ramps(&mut self, state: &mut PadState, elapsed: Duration) {
+        let settings = self
+            .active_layer
+            .and_then(|layer| self.ramps.get(&layer))
+            .copied()
+            .unwrap_or_default();
+
+        self.ramped.l2 = approach(
+            self.ramped.l2,
+            state.l2,
+            settings.trigger_rise,
+            settings.trigger_fall,
+            elapsed,
+        );
+        self.ramped.r2 = approach(
+            self.ramped.r2,
+            state.r2,
+            settings.trigger_rise,
+            settings.trigger_fall,
+            elapsed,
+        );
+        self.ramped.steer = approach(
+            self.ramped.steer,
+            state.left_stick.x,
+            settings.steer_rise,
+            settings.steer_return,
+            elapsed,
+        );
+
+        state.l2 = self.ramped.l2;
+        state.r2 = self.ramped.r2;
+        state.left_stick.x = self.ramped.steer;
+    }
+
+    fn press(&mut self, code: InputCode, pressure: f32) {
+        if let Some(held) = self.held.get_mut(&code) {
+            // Analog keys report new depths while held; regular keys never
+            // repeat a press.
+            held.pressure = pressure;
             return;
         }
         // Resolve every action with the layer active at press time, then
@@ -166,7 +244,11 @@ impl Mapper {
                 self.active_layer = (self.active_layer != Some(layer)).then_some(layer);
             }
         }
-        self.held.insert(code, actions);
+        self.held.insert(code, HeldInput { actions, pressure });
+    }
+
+    fn release(&mut self, code: InputCode) {
+        self.held.remove(&code);
     }
 }
 
@@ -185,6 +267,7 @@ fn pick<'a>(
 mod tests {
     use super::*;
     use crate::domain::pad::PadButton;
+    use crate::domain::ramp::RampSettings;
 
     const TICK: Duration = Duration::from_millis(4);
     const KEY_W: InputCode = InputCode(17);
@@ -368,5 +451,92 @@ mod tests {
         mapper.handle(press(InputCode(999)));
 
         assert_eq!(mapper.tick(TICK), PadState::NEUTRAL);
+    }
+
+    fn vehicle_with_ramps() -> Mapper {
+        let bindings = on_foot_and_vehicle();
+        let vehicle = bindings.layer_id("vehicle").unwrap();
+        let ramps = RampSettings {
+            trigger_rise: Duration::from_millis(400),
+            trigger_fall: Duration::from_millis(100),
+            steer_rise: Duration::from_millis(200),
+            steer_return: Duration::from_millis(100),
+        };
+        let mut mapper = Mapper::new(bindings, AimSettings::default()).with_ramps(vehicle, ramps);
+        mapper.handle(press(KEY_CAPS));
+        mapper.handle(release(KEY_CAPS));
+        mapper
+    }
+
+    fn ticks(mapper: &mut Mapper, count: usize) -> PadState {
+        (0..count).fold(PadState::NEUTRAL, |_, _| mapper.tick(TICK))
+    }
+
+    #[test]
+    fn throttle_builds_up_while_held_and_drops_on_release() {
+        let mut mapper = vehicle_with_ramps();
+
+        mapper.handle(press(KEY_W));
+        let after_100ms = ticks(&mut mapper, 25);
+        let after_400ms = ticks(&mut mapper, 75);
+        mapper.handle(release(KEY_W));
+        let released_50ms = ticks(&mut mapper, 12);
+
+        assert!((after_100ms.r2 - 0.25).abs() < 1e-3, "{}", after_100ms.r2);
+        assert!((after_400ms.r2 - 1.0).abs() < 1e-3);
+        assert!(released_50ms.r2 < 0.55 && released_50ms.r2 > 0.4);
+    }
+
+    #[test]
+    fn steering_ramps_up_and_returns_to_centre() {
+        let mut mapper = vehicle_with_ramps();
+
+        mapper.handle(press(KEY_D));
+        let turning = ticks(&mut mapper, 25);
+        let full_lock = ticks(&mut mapper, 50);
+        mapper.handle(release(KEY_D));
+        let centred = ticks(&mut mapper, 25);
+
+        assert!(
+            (turning.left_stick.x - 0.5).abs() < 1e-3,
+            "{}",
+            turning.left_stick.x
+        );
+        assert!((full_lock.left_stick.x - 1.0).abs() < 1e-3);
+        assert_eq!(centred.left_stick.x, 0.0);
+    }
+
+    #[test]
+    fn layers_without_ramps_respond_immediately() {
+        let mut mapper = Mapper::new(on_foot_and_vehicle(), AimSettings::default());
+
+        mapper.handle(press(KEY_D));
+
+        assert_eq!(mapper.tick(TICK).left_stick.x, 1.0);
+    }
+
+    #[test]
+    fn analog_pressure_sets_partial_deflection() {
+        let mut mapper = mapper();
+
+        mapper.handle(InputEvent::Analog {
+            code: KEY_W,
+            pressure: 0.4,
+        });
+        let light = mapper.tick(TICK);
+        mapper.handle(InputEvent::Analog {
+            code: KEY_W,
+            pressure: 0.9,
+        });
+        let deep = mapper.tick(TICK);
+        mapper.handle(InputEvent::Analog {
+            code: KEY_W,
+            pressure: 0.0,
+        });
+        let released = mapper.tick(TICK);
+
+        assert!((light.left_stick.y + 0.4).abs() < 1e-6);
+        assert!((deep.left_stick.y + 0.9).abs() < 1e-6);
+        assert_eq!(released, PadState::NEUTRAL);
     }
 }

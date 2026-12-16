@@ -7,10 +7,13 @@
 pub struct InputCode(pub u16);
 
 /// A single physical input event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     /// A key or mouse button changed state.
     Key { code: InputCode, pressed: bool },
+    /// A pressure-sensitive key (e.g. a Hall effect keyboard in analog mode)
+    /// pressed to `pressure` in `[0.0, 1.0]`; `0.0` means released.
+    Analog { code: InputCode, pressure: f32 },
     /// Relative mouse motion in device counts.
     Motion { dx: i32, dy: i32 },
 }

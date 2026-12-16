@@ -5,3 +5,4 @@ pub mod binding;
 pub mod input;
 pub mod mapper;
 pub mod pad;
+pub mod ramp;

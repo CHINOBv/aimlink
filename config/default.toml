@@ -92,3 +92,13 @@ KEY_S = "l2"
 KEY_SPACE = "r1"
 KEY_E = "l3"
 KEY_H = "dpad_right"
+
+# Gradual throttle, brake and steering while driving, so keys behave less
+# like on/off switches: holding W builds up throttle, tapping it gives a
+# little. Durations cover the full range in milliseconds (0 = instant).
+# With an analog (Hall effect) keyboard, set them to 0 or keep them short.
+[ramps.vehicle]
+trigger_rise_ms = 350
+trigger_fall_ms = 100
+steer_rise_ms = 180
+steer_return_ms = 120
