@@ -1,6 +1,6 @@
 //! Turns a stream of physical input events into virtual gamepad states.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use super::aim::{AimSettings, MouseAim};
@@ -68,6 +68,19 @@ struct HeldInput {
     pressure: f32,
 }
 
+/// How long a tap (e.g. a wheel notch) holds its actions, and the pause
+/// between queued taps so the game sees separate presses.
+const TAP_HOLD: Duration = Duration::from_millis(50);
+const TAP_GAP: Duration = Duration::from_millis(50);
+
+/// The tap being played back: pressed, then a pause if more are queued.
+#[derive(Debug)]
+struct ActiveTap {
+    actions: Actions,
+    pressed: bool,
+    left: Duration,
+}
+
 /// Outputs smoothed by ramps, carried between ticks.
 #[derive(Debug, Default, Clone, Copy)]
 struct RampedOutputs {
@@ -85,6 +98,8 @@ pub struct Mapper {
     active_layer: Option<LayerId>,
     held: HashMap<InputCode, HeldInput>,
     ramped: RampedOutputs,
+    pending_taps: VecDeque<Actions>,
+    tap: Option<ActiveTap>,
     pending_motion: (i32, i32),
 }
 
@@ -97,6 +112,8 @@ impl Mapper {
             active_layer: None,
             held: HashMap::new(),
             ramped: RampedOutputs::default(),
+            pending_taps: VecDeque::new(),
+            tap: None,
             pending_motion: (0, 0),
         }
     }
@@ -137,6 +154,11 @@ impl Mapper {
                     self.press(code, pressure);
                 }
             }
+            InputEvent::Tap { code } => {
+                if let Some(actions) = self.resolve(code) {
+                    self.pending_taps.push_back(actions);
+                }
+            }
             InputEvent::Motion { dx, dy } => {
                 self.pending_motion.0 = self.pending_motion.0.saturating_add(dx);
                 self.pending_motion.1 = self.pending_motion.1.saturating_add(dy);
@@ -147,8 +169,16 @@ impl Mapper {
     /// Produces the gamepad state for a tick that lasted `elapsed`, consuming
     /// the mouse motion accumulated since the previous tick.
     pub fn tick(&mut self, elapsed: Duration) -> PadState {
+        if self.tap.is_none() {
+            self.tap = self.pending_taps.pop_front().map(|actions| ActiveTap {
+                actions,
+                pressed: true,
+                left: TAP_HOLD,
+            });
+        }
         let mut state = self.target_state();
         self.apply_ramps(&mut state, elapsed);
+        self.advance_tap(elapsed);
 
         let (dx, dy) = std::mem::take(&mut self.pending_motion);
         let mouse = self.aim.update(dx, dy, elapsed);
@@ -160,6 +190,8 @@ impl Mapper {
     /// kept so capture can resume where the player left it.
     pub fn reset(&mut self) {
         self.held.clear();
+        self.pending_taps.clear();
+        self.tap = None;
         self.ramped = RampedOutputs::default();
         self.pending_motion = (0, 0);
         self.aim.reset();
@@ -176,16 +208,26 @@ impl Mapper {
         let mut left = StickInput::default();
         let mut right = StickInput::default();
 
-        for held in self.held.values() {
-            for action in &held.actions {
+        let tap = self
+            .tap
+            .as_ref()
+            .filter(|tap| tap.pressed)
+            .map(|tap| (&tap.actions, 1.0));
+        let inputs = self
+            .held
+            .values()
+            .map(|held| (&held.actions, held.pressure))
+            .chain(tap);
+        for (actions, pressure) in inputs {
+            for action in actions {
                 match *action {
                     Action::Button(button) => state.buttons.insert(button),
-                    Action::Trigger(Trigger::L2) => state.l2 = state.l2.max(held.pressure),
-                    Action::Trigger(Trigger::R2) => state.r2 = state.r2.max(held.pressure),
+                    Action::Trigger(Trigger::L2) => state.l2 = state.l2.max(pressure),
+                    Action::Trigger(Trigger::R2) => state.r2 = state.r2.max(pressure),
                     Action::StickPush(stick, direction) => {
                         pick(stick, &mut left, &mut right)
                             .directions
-                            .hold(direction, held.pressure);
+                            .hold(direction, pressure);
                     }
                     Action::StickScale(stick, factor) => {
                         let input = pick(stick, &mut left, &mut right);
@@ -237,19 +279,39 @@ impl Mapper {
         state.left_stick.x = self.ramped.steer;
     }
 
-    fn press(&mut self, code: InputCode, pressure: f32) {
-        // Resolve every action with the layer active at press time, then
-        // apply layer switches, so e.g. "enter vehicle + switch to the
-        // vehicle layer" sends the same button in both directions.
-        let Some(actions) = self.bindings.resolve(code, self.active_layer) else {
-            return;
-        };
-        let actions = actions.to_vec();
+    /// Actions of `code` in the layer active right now, after applying the
+    /// layer switches among them. Resolving first keeps e.g. "enter vehicle +
+    /// switch to the vehicle layer" sending the same button both ways.
+    fn resolve(&mut self, code: InputCode) -> Option<Actions> {
+        let actions = self.bindings.resolve(code, self.active_layer)?.to_vec();
         for action in &actions {
             if let Action::ToggleLayer(layer) = *action {
                 self.active_layer = (self.active_layer != Some(layer)).then_some(layer);
             }
         }
+        Some(actions)
+    }
+
+    fn advance_tap(&mut self, elapsed: Duration) {
+        let Some(tap) = &mut self.tap else {
+            return;
+        };
+        tap.left = tap.left.saturating_sub(elapsed);
+        if !tap.left.is_zero() {
+            return;
+        }
+        if tap.pressed && !self.pending_taps.is_empty() {
+            tap.pressed = false;
+            tap.left = TAP_GAP;
+        } else {
+            self.tap = None;
+        }
+    }
+
+    fn press(&mut self, code: InputCode, pressure: f32) {
+        let Some(actions) = self.resolve(code) else {
+            return;
+        };
         self.held.insert(code, HeldInput { actions, pressure });
     }
 }
@@ -303,6 +365,7 @@ mod tests {
         bindings.bind(KEY_D, Action::StickPush(Stick::Left, Direction::Right));
         bindings.bind(KEY_ALT, Action::StickScale(Stick::Left, 0.5));
         bindings.bind(KEY_SPACE, Action::Button(PadButton::Square));
+        bindings.bind(InputCode::WHEEL_UP, Action::Button(PadButton::DpadUp));
         let vehicle = bindings.add_layer("vehicle").unwrap();
         bindings.bind(KEY_CAPS, Action::ToggleLayer(vehicle));
         bindings.bind_in_layer(vehicle, KEY_W, Action::Trigger(Trigger::R2));
@@ -577,5 +640,64 @@ mod tests {
         mapper.handle(analog(KEY_W, 0.5));
 
         assert!((mapper.tick(TICK).left_stick.y + 0.5).abs() < 1e-6);
+    }
+
+    fn dpad_up_over(mapper: &mut Mapper, ticks: usize) -> Vec<bool> {
+        (0..ticks)
+            .map(|_| {
+                mapper
+                    .tick(Duration::from_millis(10))
+                    .buttons
+                    .contains(PadButton::DpadUp)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_wheel_notch_taps_its_button_briefly() {
+        let mut mapper = mapper();
+
+        mapper.handle(InputEvent::Tap {
+            code: InputCode::WHEEL_UP,
+        });
+
+        assert_eq!(
+            dpad_up_over(&mut mapper, 7),
+            [true, true, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn quick_notches_become_separate_presses() {
+        let mut mapper = mapper();
+        let notch = InputEvent::Tap {
+            code: InputCode::WHEEL_UP,
+        };
+
+        mapper.handle(notch);
+        mapper.handle(notch);
+        let states = dpad_up_over(&mut mapper, 20);
+
+        let presses =
+            states.windows(2).filter(|pair| !pair[0] && pair[1]).count() + usize::from(states[0]);
+        assert_eq!(presses, 2);
+        assert!(!states[19]);
+    }
+
+    #[test]
+    fn unbound_taps_and_reset_leave_the_pad_neutral() {
+        let mut mapper = mapper();
+
+        mapper.handle(InputEvent::Tap {
+            code: InputCode::WHEEL_DOWN,
+        });
+        let unbound = mapper.tick(TICK);
+        mapper.handle(InputEvent::Tap {
+            code: InputCode::WHEEL_UP,
+        });
+        mapper.reset();
+
+        assert_eq!(unbound, PadState::NEUTRAL);
+        assert_eq!(mapper.tick(TICK), PadState::NEUTRAL);
     }
 }

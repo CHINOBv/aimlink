@@ -4,8 +4,9 @@
 # another file with `aimlink --config <path>`.
 #
 # Input names are Linux input codes: KEY_* for keys, BTN_LEFT / BTN_RIGHT /
-# BTN_MIDDLE / BTN_SIDE / BTN_EXTRA for mouse buttons. `aimlink --list-keys`
-# prints every accepted name.
+# BTN_MIDDLE / BTN_SIDE / BTN_EXTRA for mouse buttons, WHEEL_UP / WHEEL_DOWN
+# for wheel notches (each notch is a quick tap). `aimlink --list-keys` prints
+# every accepted name.
 #
 # Actions:
 #   buttons   cross circle square triangle l1 r1 l3 r3 create options ps
@@ -60,6 +61,8 @@ BTN_LEFT = "r2"
 BTN_RIGHT = "l2"
 BTN_MIDDLE = "r3"
 BTN_SIDE = "l1"
+WHEEL_UP = "dpad_up"
+WHEEL_DOWN = "dpad_down"
 KEY_LEFTSHIFT = "cross"
 KEY_SPACE = "square"
 # Enter/exit a vehicle and switch to the matching layout in one press.

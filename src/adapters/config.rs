@@ -332,7 +332,16 @@ fn parse_actions(
         .collect()
 }
 
+/// Input names that are not Linux key codes.
+pub const WHEEL_INPUTS: [(&str, InputCode); 2] = [
+    ("WHEEL_UP", InputCode::WHEEL_UP),
+    ("WHEEL_DOWN", InputCode::WHEEL_DOWN),
+];
+
 fn parse_input(name: &str) -> Result<InputCode, ConfigError> {
+    if let Some((_, code)) = WHEEL_INPUTS.iter().find(|(wheel, _)| *wheel == name) {
+        return Ok(*code);
+    }
     KeyCode::from_str(name)
         .map(|key| InputCode(key.code()))
         .map_err(|_| ConfigError::UnknownInput(name.to_owned()))
@@ -644,5 +653,14 @@ mod tests {
             parse("[analog]\nkeys = [\"KEY_Z\"]").unwrap_err(),
             ConfigError::Analog(AnalogSettingsError::UnknownKey(44))
         ));
+    }
+
+    #[test]
+    fn wheel_inputs_can_be_bound() {
+        let profile =
+            parse("[bindings]\nWHEEL_UP = \"dpad_up\"\nWHEEL_DOWN = \"dpad_down\"").unwrap();
+
+        assert!(profile.bindings.is_bound(InputCode::WHEEL_UP));
+        assert!(profile.bindings.is_bound(InputCode::WHEEL_DOWN));
     }
 }

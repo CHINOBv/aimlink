@@ -75,6 +75,7 @@ Set `RUST_LOG=debug` for more detail.
 | Left Ctrl | L3 (crouch) | | T / G / X / E | D-pad up / left / down / right |
 | Esc | Options | | Backspace | Create |
 | Home | PS | | Caps Lock | fix layout (toggle **vehicle**) |
+| | | | Wheel up / down | D-pad up / down (one tap per notch) |
 
 **Driving.** F enters or exits a vehicle *and* switches the layout, so W/S
 become throttle/brake (R2/L2), Space the handbrake (R1), E the horn (L3) and
@@ -147,8 +148,8 @@ linear (when available) makes the mouse much more predictable.
   mouse.
 - The virtual pad is an Xbox 360 pad: there is no touchpad. Use chiaki-ng's
   own controls for touchpad actions.
-- Mouse wheel and hot-plugging devices while running are not supported yet;
-  restart `aimlink` after connecting a new keyboard or mouse.
+- Hot-plugging devices while running is not supported yet; restart
+  `aimlink` after connecting a new keyboard or mouse.
 
 ## Development
 

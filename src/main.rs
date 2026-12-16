@@ -69,6 +69,7 @@ fn run() -> anyhow::Result<()> {
             (0..=LINUX_KEY_MAX)
                 .map(|code| format!("{:?}", KeyCode::new(code)))
                 .filter(|name| name.starts_with("KEY_") || name.starts_with("BTN_"))
+                .chain(config::WHEEL_INPUTS.map(|(name, _)| name.to_owned()))
                 .for_each(|name| println!("{name}"));
             Ok(())
         }

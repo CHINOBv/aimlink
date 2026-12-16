@@ -216,6 +216,16 @@ fn translate(event: evdev::InputEvent) -> Option<InputEvent> {
         EventSummary::RelativeAxis(_, RelativeAxisCode::REL_Y, dy) => {
             Some(InputEvent::Motion { dx: 0, dy })
         }
+        // Positive values scroll up. A fast flick may report several notches
+        // at once; one tap per event keeps them from piling up.
+        EventSummary::RelativeAxis(_, RelativeAxisCode::REL_WHEEL, notches) if notches != 0 => {
+            let code = if notches > 0 {
+                InputCode::WHEEL_UP
+            } else {
+                InputCode::WHEEL_DOWN
+            };
+            Some(InputEvent::Tap { code })
+        }
         _ => None,
     }
 }
@@ -256,9 +266,34 @@ mod tests {
             None
         );
         assert_eq!(
-            translate(raw(EventType::RELATIVE, RelativeAxisCode::REL_WHEEL.0, 1)),
+            translate(raw(EventType::RELATIVE, RelativeAxisCode::REL_HWHEEL.0, 1)),
             None
         );
+    }
+
+    #[test]
+    fn wheel_notches_become_taps() {
+        let notch = |value| {
+            translate(raw(
+                EventType::RELATIVE,
+                RelativeAxisCode::REL_WHEEL.0,
+                value,
+            ))
+        };
+
+        assert_eq!(
+            notch(1),
+            Some(InputEvent::Tap {
+                code: InputCode::WHEEL_UP
+            })
+        );
+        assert_eq!(
+            notch(-1),
+            Some(InputEvent::Tap {
+                code: InputCode::WHEEL_DOWN
+            })
+        );
+        assert_eq!(notch(0), None);
     }
 
     #[test]
